@@ -13,7 +13,8 @@ from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, Inl
                       ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode
 from telegram.error import Conflict, Forbidden, NetworkError
-from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ChatMemberHandler, CommandHandler,
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ChatJoinRequestHandler,
+                          ChatMemberHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 import config
@@ -128,7 +129,7 @@ async def notify_admins(bot, text, **k):
 async def gate_ok(bot, chat_id, uid, what=None):
     """True, якщо можна видати подарунок. Перевіряємо тільки перед чек-листом і практикою.
     Якщо група не задана, людина вже в групі або агент не може перевірити, пропускаємо."""
-    if not T.CHANNEL or config.is_admin(uid) or db.kv(f"gate:{uid}") == "1":
+    if not T.CHANNEL or config.is_admin(uid) or db.kv(f"gate:{uid}") == "1" or db.kv(f"jr:{uid}"):
         return True
     try:
         m = await bot.get_chat_member(T.CHANNEL, uid)
@@ -145,10 +146,21 @@ async def gate_ok(bot, chat_id, uid, what=None):
         return True
     if what:  # запам'ятати, який подарунок людина хотіла, щоб видати його після підписки
         db.kv(f"gate_src:{uid}", what)
-    url = T.CHANNEL_LINK or "https://t.me/" + str(T.CHANNEL).lstrip("@")
+    url = group_link() or "https://t.me/" + str(T.CHANNEL).lstrip("@")
     await bot.send_message(chat_id, T.GATE, parse_mode=HTML,
                            reply_markup=kb([[(T.BTN_GATE_SUB, url)], [(T.BTN_GATE_CHECK, "gate")]]))
     return False
+
+
+def group_link():
+    """Посилання в групу: з заявками (агент створив сам), а поки його немає, звичайне."""
+    return (T.JOIN_APPROVAL and db.kv("jr_link")) or T.CHANNEL_LINK
+
+
+def glink(text):
+    """Підставити посилання з заявками замість старого в будь-якому тексті чи кнопці."""
+    new = group_link()
+    return text.replace(T.CHANNEL_LINK, new) if T.CHANNEL_LINK and new else text
 
 
 async def give(bot, chat_id, uid, what):
@@ -184,11 +196,143 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await notify_admins(context.bot, T.ADMIN_CHAT_ADDED.format(title=esc(upd.chat.title or ""), id=upd.chat.id))
 
 
+# ================== заявки в групу: тільки зі схваленням власниці ==================
+
+async def jr_link_job(context):
+    """Один раз створити посилання в групу з заявками. Без дозволу «Додавати учасників» нагадати власниці раз на добу."""
+    if not (T.JOIN_APPROVAL and T.CHANNEL) or db.kv("jr_link"):
+        return
+    try:
+        link = await context.bot.create_chat_invite_link(T.CHANNEL, name="Агент: вхід за заявкою", creates_join_request=True)
+    except Exception as e:
+        log.warning("jr link: %s", e)
+        day = datetime.now(config.TZ).strftime("%Y-%m-%d")
+        if db.kv("jr_link_warn") != day:
+            db.kv("jr_link_warn", day)
+            await notify_admins(context.bot, T.ADMIN_JR_NO_RIGHT.format(channel=esc(T.CHANNEL_NAME)))
+        return
+    db.kv("jr_link", link.invite_link)
+    await notify_admins(context.bot, T.ADMIN_JR_LINK.format(link=esc(link.invite_link)))
+
+
+def user_acts(uid):
+    """Що людина робила в агенті: коротко, для повідомлення про заявку."""
+    with db.conn() as c:
+        rows = c.execute("SELECT ev, extra FROM events WHERE user_id=? ORDER BY at", (uid,)).fetchall()
+    seen, out = set(), []
+    for ev, extra in rows:
+        if ev in ("start", "join_req", "gate_ok", "medit_inv"):
+            continue
+        name = T.EV_NAMES.get(ev, ev)
+        if ev == "product" and extra in T.PRODUCTS:
+            name = f"{name} «{T.PRODUCTS[extra][0]}»"
+        elif ev == "quiz_done" and extra in T.QUIZ_RESULTS:
+            name = f"{name} ({T.QUIZ_RESULTS[extra][0]})"
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return ", ".join(esc(x) for x in out[:8]) or T.JR_NO_ACTS
+
+
+async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Людина подала заявку в групу: одразу віддаємо подарунок (якщо чекала), а власниці кнопки «Пустити / Відхилити»."""
+    req = update.chat_join_request
+    if not req or not T.CHANNEL or str(req.chat.id) != str(T.CHANNEL).strip():
+        return
+    u, bot = req.from_user, context.bot
+    if banned(u.id):
+        try:
+            await req.decline()
+        except Exception as e:
+            log.warning("jr decline banned: %s", e)
+    else:
+        db.kv(f"jr:{u.id}", "1")
+        db.log_ev(u.id, "join_req")
+        what = db.kv(f"gate_src:{u.id}")
+        if what:  # людина чекала на подарунок: віддаємо одразу, не чекаючи схвалення
+            db.kv(f"gate_src:{u.id}", "")
+            try:
+                await bot.send_message(u.id, T.GATE_REQ_OK, reply_markup=kb_bottom(u.id))
+                await give(bot, u.id, u.id, "practice" if what == "practice" else "gift")
+            except Exception as e:
+                log.warning("jr gift %s: %s", u.id, e)
+    du = db.user(u.id)
+    if du:
+        date = datetime.fromtimestamp(du["joined"] or 0, config.TZ).strftime("%d.%m.%Y")
+        came = T.JR_CAME.format(date=date, src=esc(du["src"] if du["src"] not in ("", "direct") else "напряму"))
+    else:
+        came = T.JR_NOT_IN_BOT
+    text = T.ADMIN_JR.format(name=esc(u.full_name), nick=f"@{esc(u.username)}" if u.username else T.JR_NO_NICK,
+                             came=came, acts=user_acts(u.id) if du else T.JR_NO_ACTS)
+    if banned(u.id):
+        await notify_admins(bot, text + T.JR_BANNED)
+    else:
+        await notify_admins(bot, text, reply_markup=kb([[(T.BTN_JR_OK, f"jr_ok:{u.id}"), (T.BTN_JR_NO, f"jr_no:{u.id}")]]))
+
+
+async def jr_decide(q, bot, data):
+    ok = data.startswith("jr_ok:")
+    target = int(data.split(":")[1])
+    try:
+        if ok:
+            await bot.approve_chat_join_request(T.CHANNEL, target)
+        else:
+            await bot.decline_chat_join_request(T.CHANNEL, target)
+        add = T.JR_DONE_OK if ok else T.JR_DONE_NO
+    except Exception as e:
+        log.warning("jr decide %s: %s", target, e)
+        add = T.JR_GONE
+    try:
+        await q.message.edit_text(q.message.text_html + add, parse_mode=HTML)
+    except Exception:
+        await bot.send_message(q.message.chat_id, add.strip())
+
+
+# ================== блокування в агенті ==================
+
+def banned(uid):
+    return db.kv(f"ban:{uid}") == "1" and not config.is_admin(uid)
+
+
+def ban_ids():
+    with db.conn() as c:
+        return [int(r[0][4:]) for r in c.execute("SELECT key FROM kv WHERE key LIKE 'ban:%' AND value='1'").fetchall()]
+
+
+async def ban_decide(q, bot, data):
+    on = data.startswith("ban:")
+    target = int(data.split(":")[1])
+    if config.is_admin(target):
+        return
+    db.kv(f"ban:{target}", "1" if on else "")
+    btn = (T.BTN_UNBAN, f"unban:{target}") if on else (T.BTN_BAN, f"ban:{target}")
+    base = q.message.text_html.replace(T.BAN_DONE.strip(), "").replace(T.UNBAN_DONE.strip(), "").rstrip()
+    try:
+        await q.message.edit_text(base + (T.BAN_DONE if on else T.UNBAN_DONE), parse_mode=HTML, reply_markup=kb([[btn]]))
+    except Exception:
+        await bot.send_message(q.message.chat_id, (T.BAN_DONE if on else T.UNBAN_DONE).strip())
+
+
+async def show_banlist(bot, chat_id):
+    ids = ban_ids()
+    if not ids:
+        await bot.send_message(chat_id, T.BANLIST_EMPTY)
+        return
+    rows = []
+    for i in ids[:40]:
+        u = db.user(i) or {"name": str(i), "username": ""}
+        label = (u.get("name") or str(i)) + (f" @{u['username']}" if u.get("username") else "")
+        rows.append([(f"{T.BTN_UNBAN}: {label}"[:60], f"unban:{i}")])
+    await bot.send_message(chat_id, T.BANLIST_TITLE, parse_mode=HTML, reply_markup=kb(rows))
+
+
 # ================== старт і меню ==================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     chat_id = update.effective_chat.id
+    if banned(u.id):
+        return
     src = (context.args[0] if context.args else "")[:40]
     is_new = db.touch_user(u.id, u.full_name, u.username or "", src)
     state(u.id, "")
@@ -198,7 +342,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    kb_bottom(u.id), T.PHOTOS.get("welcome"))
         total, _, _ = db.stats()
         if not config.is_admin(u.id):
-            await notify_admins(context.bot, T.ADMIN_NEW_USER.format(who=who(u), src=esc(src or "напряму"), total=total))
+            await notify_admins(context.bot, T.ADMIN_NEW_USER.format(who=who(u), src=esc(src or "напряму"), total=total),
+                                reply_markup=kb([[(T.BTN_BAN, f"ban:{u.id}")]]))
     else:
         await update.message.reply_text(T.WELCOME_BACK.format(name=esc(u.first_name)), parse_mode=HTML,
                                         reply_markup=kb_bottom(u.id))
@@ -297,6 +442,7 @@ async def show_products(chat_id, context, edit_msg=None, uid=0):
 async def show_product(chat_id, context, key, edit_msg=None):
     name, text = T.PRODUCTS[key]
     first = T.PRODUCT_LINKS.get(key) or (T.BTN_WRITE_ME, f"write:{key}")
+    first = (first[0], glink(first[1]))
     markup = kb([[first], [(T.BTN_BACK, "products"), (T.BTN_HOME, "home")]])
     media = T.PRODUCT_PHOTOS.get(key)
     if edit_msg and edit_msg.text and not media_path(media):
@@ -327,7 +473,7 @@ async def show_contacts(chat_id, context, uid=0):
     rows = [[(T.BTN_WRITE_ME, "write:contacts")], [(T.BTN_HOME, "home")]]
     if launch:  # у агенті з продажами «Про мене» живе тут, бо головна кнопка меню зайнята запуском
         rows[1].insert(0, (T.BTN_MAIN, "about"))
-    await send(context.bot, chat_id, T.CONTACTS, kb(rows), T.PHOTOS.get("contacts"))
+    await send(context.bot, chat_id, glink(T.CONTACTS), kb(rows), T.PHOTOS.get("contacts"))
 
 
 async def ask_start(chat_id, context, uid, topic=""):
@@ -395,7 +541,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     total, week, src = db.stats()
     sources = "\n".join(f"• {esc(s)}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
-    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")], [(T.BTN_STATS, "adm")]]
+    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")], [(T.BTN_BANLIST, "banlist"), (T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -417,7 +563,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     uid, chat_id, data = update.effective_user.id, q.message.chat_id, q.data or ""
+    if banned(uid):
+        return
     if data == "gate":
+        if db.kv(f"jr:{uid}") and not db.kv(f"gate_src:{uid}"):  # заявку подала, подарунок уже прийшов
+            await context.bot.send_message(chat_id, T.GATE_ALREADY, reply_markup=kb_bottom(uid))
+            return
         if T.CHANNEL and not config.is_admin(uid):
             db.kv(f"gate:{uid}", "")
         if await gate_ok(context.bot, chat_id, uid):
@@ -447,6 +598,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data.startswith(("jr_ok:", "jr_no:")):
+        await jr_decide(q, context.bot, data)
+    elif config.is_admin(uid) and data.startswith(("ban:", "unban:")):
+        await ban_decide(q, context.bot, data)
+    elif config.is_admin(uid) and data == "banlist":
+        await show_banlist(context.bot, chat_id)
     elif config.is_admin(uid) and data == "adm":
         await show_admin(chat_id, context, q.message)
     elif config.is_admin(uid) and data == "report":
@@ -478,6 +635,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     u = update.effective_user
     uid, chat_id = u.id, msg.chat_id
+    if banned(uid):
+        return
     db.touch_user(uid, u.full_name, u.username or "")
     text = msg.text or ""
     text = T.OLD_BUTTONS.get(text, text)  # старі назви кнопок теж працюють
@@ -524,7 +683,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db.kv(f"bc_src:{uid}", f"{chat_id}:{msg.message_id}")
         state(uid, "bc_ready")
         await context.bot.copy_message(chat_id, chat_id, msg.message_id)
-        n = len([i for i in db.active_ids() if not config.is_admin(i)])
+        skip = set(ban_ids())
+        n = len([i for i in db.active_ids() if not config.is_admin(i) and i not in skip])
         await context.bot.send_message(chat_id, T.BC_PREVIEW.format(n=n),
                                        reply_markup=kb([[(T.BTN_SEND, "bc_go")], [(T.BTN_EDIT, "bc_edit"), (T.BTN_NOT_NOW, "bc_no")]]))
         return
@@ -570,8 +730,9 @@ async def broadcast(context, chat_id, uid):
     db.kv(f"bc_src:{uid}", "")  # одразу: повторне натискання нічого не розішле
     from_chat, mid = src.split(":")
     ok = fail = 0
+    skip = set(ban_ids())
     for target in db.active_ids():
-        if config.is_admin(target):
+        if config.is_admin(target) or target in skip:
             continue
         try:
             await context.bot.copy_message(target, int(from_chat), int(mid))
@@ -725,10 +886,12 @@ def main():
     app.add_handler(CommandHandler("test_stat", test_stat))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatJoinRequestHandler(on_join_request))
     if launch:
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_message))
-    app.job_queue.run_repeating(report_job, interval=600, first=60)  # звіт о 9:00, один раз на день
+    app.job_queue.run_repeating(report_job, interval=600, first=60)
+    app.job_queue.run_repeating(jr_link_job, interval=600, first=20)  # посилання в групу з заявками  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
     log.info("Агент запускається")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
