@@ -8,15 +8,17 @@ import logging
 import os
 from collections import Counter
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
-                      ReplyKeyboardMarkup, Update)
+                      ReplyKeyboardMarkup, Update, WebAppInfo)
 from telegram.constants import ParseMode
 from telegram.error import Conflict, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ChatJoinRequestHandler,
                           ChatMemberHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
+import advent
 import config
 import db
 import kviz
@@ -42,22 +44,28 @@ def main_button():
 
 
 def menu_buttons():
-    b = [main_button(), T.BTN_MAIN, T.BTN_QUIZ, T.BTN_PRODUCTS, T.BTN_ASK, T.BTN_CABINET, T.BTN_CONTACTS, T.BTN_ADMIN]
+    b = [main_button(), T.BTN_MAIN, T.BTN_QUIZ, T.BTN_PRODUCTS, T.BTN_ASK, T.BTN_CABINET, T.BTN_CONTACTS, T.BTN_ADMIN,
+         T.BTN_ADVENT]  # кнопка адвенту працює і після того, як зникне з меню
     return set(b)
 
 
 def kb_bottom(uid):
     """Нижнє меню: широка головна кнопка зверху, далі по 2 в ряд. Власниці ще «Керування»."""
     rows = [[main_button()], [T.BTN_QUIZ], [T.BTN_PRODUCTS, T.BTN_ASK], [T.BTN_CABINET, T.BTN_CONTACTS]]
+    if advent.menu_on():
+        rows.insert(1, [T.BTN_ADVENT])
     if config.is_admin(uid):
         rows.append([T.BTN_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
 def kb(rows):
-    """rows: [[("Текст", "callback або https://посилання"), ...], ...]"""
-    return InlineKeyboardMarkup([[InlineKeyboardButton(t, url=d) if d.startswith("http") else
-                                  InlineKeyboardButton(t, callback_data=d) for t, d in r] for r in rows if r])
+    """rows: [[("Текст", "callback, https://посилання або webapp:https://сторінка"), ...], ...]"""
+    def btn(t, d):
+        if d.startswith("webapp:"):
+            return InlineKeyboardButton(t, web_app=WebAppInfo(d[7:]))
+        return InlineKeyboardButton(t, url=d) if d.startswith("http") else InlineKeyboardButton(t, callback_data=d)
+    return InlineKeyboardMarkup([[btn(t, d) for t, d in r] for r in rows if r])
 
 
 def kb_nav(back=None):
@@ -364,6 +372,8 @@ async def after_start(context, chat_id, uid, src, is_new):
         await give(context.bot, chat_id, uid, "practice")
     elif word == "test":
         await quiz_intro(context.bot, chat_id)
+    elif word == "advent":
+        await adv_open(context.bot, chat_id, uid)
     elif product:
         db.log_ev(uid, "product", product)
         await show_product(chat_id, context, product)
@@ -537,11 +547,152 @@ async def test_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(kviz.stats(set(config.ADMIN_IDS)), parse_mode=HTML)
 
 
+# ================== адвент «Грудень до себе» ==================
+
+async def adv_give(bot, uid, kind):
+    """Подарунок з віконця адвенту приходить у чат з агентом (і з календаря-сторінки теж)."""
+    ctx = SimpleNamespace(bot=bot)
+    db.log_ev(uid, "advent_gift", kind)
+    if kind == "practice":
+        await send_practice(bot, uid, uid)
+    elif kind == "gift":
+        await send_gift(bot, uid, uid)
+    elif kind == "quiz":
+        await quiz_intro(bot, uid)
+    elif kind == "medit" and T.MEDIT_LINK:
+        await bot.send_message(uid, T.ADV_MEDIT, parse_mode=HTML,
+                               reply_markup=kb([[(T.BTN_MEDIT, T.MEDIT_LINK)], [(T.BTN_HOME, "home")]]))
+    elif kind in ("group", "mini") and kind in T.PRODUCTS:
+        await show_product(uid, ctx, kind)
+
+
+def adv_day_markup(uid, n):
+    d = advent.day(n)
+    done = n in advent.done_days(uid)
+    rows = [[(T.BTN_ADV_DONE_ALREADY if done else T.BTN_ADV_DONE, f"adv:done:{n}")]]
+    if d["gift"]:
+        rows.append([(d["gift_btn"], f"adv:gift:{n}")])
+    url = advent.webapp_url()
+    rows.append([(T.BTN_ADV_OPEN, "webapp:" + url) if url else (T.BTN_ADV_ALL, "adv:list"), (T.BTN_HOME, "home")])
+    return kb(rows)
+
+
+async def adv_show_day(bot, chat_id, uid, n, edit_msg=None):
+    if not 1 <= n <= advent.TOTAL:
+        return
+    if n > advent.visible(uid):
+        await bot.send_message(chat_id, T.ADV_LOCKED.format(date=advent.open_date(n)))
+        return
+    d = advent.day(n)
+    text = T.ADV_DAY.format(week=d["week"], n=n, title=d["title"], text=d["text"], task=d["task"])
+    db.log_ev(uid, "advent_open", str(n))
+    await _show(bot, chat_id, text, adv_day_markup(uid, n), edit_msg)
+
+
+async def adv_list(bot, chat_id, uid, edit_msg=None):
+    done = set(advent.done_days(uid))
+    vis = advent.visible(uid)
+    btns = []
+    for n in range(1, vis + 1):
+        mark = "✅" if n in done else ("🎁" if T.ADVENT_DAYS[n - 1][3] else "")
+        btns.append((f"{mark}{n}", f"adv:day:{n}"))
+    rows = [btns[i:i + 6] for i in range(0, len(btns), 6)]
+    rows.append([(T.BTN_HOME, "home")])
+    await _show(bot, chat_id, T.ADV_LIST.format(done=len(done)), kb(rows), edit_msg)
+
+
+async def adv_open(bot, chat_id, uid):
+    """Кнопка меню і ?start=advent: записує в адвент і показує календар або сьогоднішнє віконце."""
+    advent.join(uid)
+    vis = advent.visible(uid)
+    url = advent.webapp_url()
+    if vis == 0:
+        rows = [[(T.BTN_ADV_OPEN, "webapp:" + url)]] if url else []
+        await bot.send_message(chat_id, T.ADV_SOON, parse_mode=HTML, reply_markup=kb(rows + [[(T.BTN_HOME, "home")]]))
+        return
+    if url:
+        await bot.send_message(chat_id, T.ADV_INTRO.format(done=len(advent.done_days(uid))), parse_mode=HTML,
+                               reply_markup=kb([[(T.BTN_ADV_OPEN, "webapp:" + url)],
+                                                [(T.BTN_ADV_TODAY, f"adv:day:{advent.opened() or 1}")],
+                                                [(T.BTN_HOME, "home")]]))
+        return
+    await adv_show_day(bot, chat_id, uid, advent.opened() or 1)
+
+
+async def adv_callback(bot, q, uid, chat_id, data):
+    parts = data.split(":")
+    try:
+        n = int(parts[2]) if len(parts) > 2 else 0
+    except ValueError:
+        return
+    if parts[1] == "list":
+        await adv_list(bot, chat_id, uid, q.message)
+    elif parts[1] == "day":
+        await adv_show_day(bot, chat_id, uid, n, q.message)
+    elif parts[1] == "done" and 1 <= n <= advent.visible(uid):
+        advent.mark_done(uid, n)
+        try:
+            await q.message.edit_reply_markup(adv_day_markup(uid, n))
+        except Exception:
+            pass
+        await bot.send_message(chat_id, T.ADV_DONE_OK.format(done=len(advent.done_days(uid))), parse_mode=HTML)
+    elif parts[1] == "gift" and 1 <= n <= advent.visible(uid) and T.ADVENT_DAYS[n - 1][3]:
+        await adv_give(bot, uid, T.ADVENT_DAYS[n - 1][3])
+
+
+def adv_stats():
+    names = {}
+    with db.conn() as c:
+        for r in c.execute("SELECT user_id, name, username FROM users").fetchall():
+            names[r[0]] = who({"name": r[1], "username": r[2]})
+    return advent.stats_text(names)
+
+
+async def advent_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if config.is_admin(update.effective_user.id):
+        await update.message.reply_text(adv_stats(), parse_mode=HTML)
+
+
+async def advent_job(context):
+    """Щоранку о 9:00 у грудні: нагадування всім учасницям адвенту про нове віконце."""
+    n = advent.opened()
+    if not 1 <= n <= advent.TOTAL or advent.now().year != T.ADVENT_YEAR or advent.now().month != 12:
+        return
+    key = f"adv_sent:{T.ADVENT_YEAR}-{n}"
+    if db.kv(key):
+        return
+    db.kv(key, "1")  # ДО відправки: після перезапуску повтору не буде
+    d = advent.day(n)
+    text = T.ADV_NEW_DAY.format(n=n, title=esc(d["title"]), gift=T.ADV_NEW_DAY_GIFT if d["gift"] else "")
+    url = advent.webapp_url()
+    rows = [[(T.BTN_ADV_TODAY, f"adv:day:{n}")]]
+    if url:
+        rows.append([(T.BTN_ADV_OPEN, "webapp:" + url)])
+    markup = kb(rows)
+    ok = fail = 0
+    skip = set(ban_ids())
+    for target in advent.participants():
+        if target in skip:
+            continue
+        try:
+            await context.bot.send_message(target, text, parse_mode=HTML, reply_markup=markup)
+            ok += 1
+        except Forbidden:
+            db.set_blocked(target)
+            fail += 1
+        except Exception as e:
+            log.warning("advent %s: %s", target, e)
+            fail += 1
+        await asyncio.sleep(0.06)
+    await notify_admins(context.bot, T.ADMIN_ADV_SENT.format(n=n, ok=ok, fail=fail))
+
+
 async def show_admin(chat_id, context, edit_msg=None):
     total, week, src = db.stats()
     sources = "\n".join(f"• {esc(s)}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
-    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")], [(T.BTN_BANLIST, "banlist"), (T.BTN_STATS, "adm")]]
+    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")], [(T.BTN_BANLIST, "banlist"), (T.BTN_STATS, "adm")],
+            [(T.BTN_ADV_STAT, "advstat")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -583,6 +734,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await launch.on_callback(update, context, data)
     elif data.startswith("qz:"):
         await quiz_callback(context, q, uid, chat_id, data)
+    elif data.startswith("adv:"):
+        await adv_callback(context.bot, q, uid, chat_id, data)
+    elif config.is_admin(uid) and data == "advstat":
+        await context.bot.send_message(chat_id, adv_stats(), parse_mode=HTML)
     elif data == "home":
         state(uid, "")
         await context.bot.send_message(chat_id, T.MENU_HINT, reply_markup=kb_bottom(uid))
@@ -648,6 +803,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await launch.show_card(context.bot, chat_id, uid)
         elif text == T.BTN_QUIZ:
             await quiz_intro(context.bot, chat_id)
+        elif text == T.BTN_ADVENT:
+            await adv_open(context.bot, chat_id, uid)
         elif text == T.BTN_MAIN:
             await show_about(chat_id, context, uid)
         elif text == T.BTN_PRODUCTS:
@@ -858,6 +1015,11 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(app: Application):
     db.init()
+    advent.GIVE = adv_give
+    try:
+        app.bot_data["web"] = await advent.start_web(app.bot)
+    except Exception as e:  # сторінка календаря не завадить агенту працювати
+        log.warning("advent web: %s", e)
     if launch:
         launch.setup()
     await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню")])
@@ -866,6 +1028,7 @@ async def post_init(app: Application):
             await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню"),
                                            BotCommand("dzherela", "Звідки приходять люди"),
                                            BotCommand("test_stat", "Статистика тесту"),
+                                           BotCommand("advent_stat", "Статистика адвенту"),
                                            BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
         except Exception as e:
             log.warning("admin commands %s: %s", a, e)
@@ -884,6 +1047,7 @@ def main():
     app.add_handler(CommandHandler("myid", myid))
     app.add_handler(CommandHandler("dzherela", dzherela))
     app.add_handler(CommandHandler("test_stat", test_stat))
+    app.add_handler(CommandHandler("advent_stat", advent_stat))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
@@ -891,6 +1055,7 @@ def main():
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_message))
     app.job_queue.run_repeating(report_job, interval=600, first=60)
+    app.job_queue.run_repeating(advent_job, interval=300, first=90)  # адвент: нове віконце о 9:00
     app.job_queue.run_repeating(jr_link_job, interval=600, first=20)  # посилання в групу з заявками  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
     log.info("Агент запускається")

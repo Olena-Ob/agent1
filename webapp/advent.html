@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="uk"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Грудень до себе</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Montserrat:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Кольори як у чек-листі Олени */
+:root{--wine:#7A1F33;--sage:#6E8B4E;--rose:#C9566F;--bg:#FDF3EC;--card:#fff;--ink:#4a2a30;--muted:#8a5a62;--line:#EBC6C0;--pink:#F9DCD6}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg)}
+body{font-family:Montserrat,sans-serif;color:var(--wine);min-height:100vh;
+  background:linear-gradient(180deg,#FCE6E0 0,var(--bg) 320px);-webkit-tap-highlight-color:transparent}
+.wrap{max-width:480px;margin:0 auto;padding:24px 16px 40px}
+h1{font-family:'Cormorant Garamond',serif;font-size:34px;line-height:1.05;text-align:center}
+.sub{text-align:center;font-size:13px;color:var(--muted);margin:8px 0 18px}
+.prog{background:var(--card);border-radius:14px;padding:12px 14px;margin-bottom:8px}
+.prog b{font-size:14px}
+.bar{height:8px;background:var(--pink);border-radius:8px;margin-top:8px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--sage);border-radius:8px;transition:width .4s}
+.wk{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--sage);font-weight:600;margin:18px 0 8px}
+.g{display:grid;grid-template-columns:repeat(7,1fr);gap:8px}
+.b{aspect-ratio:1;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:600;
+  font-size:14px;position:relative;border:none;font-family:inherit;cursor:pointer}
+.b.open{background:var(--card);color:var(--wine);border:1.5px solid var(--rose)}
+.b.done{background:var(--sage);color:#fff}
+.b.today{background:var(--wine);color:#fff;box-shadow:0 0 0 3px var(--pink),0 0 0 5px var(--rose)}
+.b.today.done{background:var(--sage)}
+.b.lock{background:rgba(255,255,255,.6);color:#c9a9ae;border:1.5px dashed var(--line);cursor:default}
+.b.gift::after{content:"🎁";position:absolute;font-size:11px;top:-5px;right:-5px}
+.note{font-size:11px;color:var(--muted);text-align:center;margin-top:20px;line-height:1.6}
+.soon{background:var(--card);border-radius:18px;padding:18px;font-size:14px;line-height:1.55;color:var(--ink);margin-top:10px}
+.back{font-size:14px;margin-bottom:14px;background:none;border:none;color:var(--wine);font-family:inherit;cursor:pointer;padding:6px 0}
+.card{background:var(--card);border-radius:20px;padding:22px 18px}
+.day{font-size:12px;color:var(--sage);font-weight:600;letter-spacing:.06em;text-transform:uppercase}
+h2{font-family:'Cormorant Garamond',serif;font-size:28px;line-height:1.1;margin:6px 0 12px}
+.txt{font-size:15px;line-height:1.55;color:var(--ink);white-space:pre-line}
+.task{background:var(--bg);border-left:3px solid var(--sage);border-radius:10px;padding:12px;font-size:15px;line-height:1.5;color:var(--ink);margin-top:14px}
+.task b{color:var(--wine)}
+.btn{display:block;width:100%;text-align:center;background:var(--wine);color:#fff;border:none;border-radius:14px;
+  padding:14px;font-weight:600;font-size:15px;font-family:inherit;margin-top:16px;cursor:pointer}
+.btn.ok{background:var(--sage)}
+.btn2{display:block;width:100%;text-align:center;color:var(--wine);background:var(--card);border:1.5px solid var(--wine);
+  border-radius:14px;padding:12px;font-weight:500;font-size:15px;font-family:inherit;margin-top:10px;cursor:pointer}
+.nav{display:flex;gap:10px}.nav .btn2{flex:1}
+.toast{position:fixed;left:16px;right:16px;bottom:20px;max-width:448px;margin:0 auto;background:var(--wine);color:#fff;
+  border-radius:14px;padding:14px;text-align:center;font-size:14px;opacity:0;transform:translateY(10px);transition:.3s;pointer-events:none}
+.toast.on{opacity:1;transform:none}
+.err{text-align:center;color:var(--muted);font-size:14px;line-height:1.6;margin-top:40px}
+.adm{font-size:11px;text-align:center;color:var(--muted);margin-top:6px}
+</style>
+</head><body>
+<div class="wrap" id="app"><div class="err">Завантажую календар…</div></div>
+<div class="toast" id="toast"></div>
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor('#FCE6E0'); tg.setBackgroundColor('#FDF3EC'); } catch (e) {} }
+const init = tg ? tg.initData : '';
+const app = document.getElementById('app');
+let S = null;
+
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),2600)}
+function haptic(){try{tg.HapticFeedback.notificationOccurred('success')}catch(e){}}
+async function api(path, extra){
+  const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({init},extra||{}))});
+  if(!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+function weekOf(n){let w=S.weeks[0].name;for(const x of S.weeks){if(n>=x.from)w=x.name}return w}
+
+function calendar(){
+  if (tg) tg.BackButton.hide();
+  const done = new Set(S.done);
+  const pct = Math.round(done.size / S.total * 100);
+  let h = `<h1>Грудень до себе<br>31 день 🌿</h1><div class="sub">Щодня нове віконце о ${S.hour}:00</div>`;
+  if (S.admin) h += `<div class="adm">Ви власниця: бачите всі віконця одразу</div>`;
+  h += `<div class="prog"><b>Виконано ${done.size} з ${S.total}</b><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+  if (S.soon) h += `<div class="soon">${S.soon.replace(/\n/g,'<br>')}</div>`;
+  const today = S.opened;
+  let cur = '';
+  for (let n = 1; n <= S.total; n++) {
+    const w = weekOf(n);
+    if (w !== cur) { if (cur) h += `</div>`; h += `<div class="wk">${esc(w)}</div><div class="g">`; cur = w; }
+    const open = n <= S.opened;
+    let cls = open ? (done.has(n) ? 'done' : 'open') : 'lock';
+    if (open && n === today && !S.admin) cls += ' today';
+    if (S.gifts.includes(n)) cls += ' gift';
+    h += `<button class="b ${cls}" ${open ? `onclick="showDay(${n})"` : 'disabled'}>${n}</button>`;
+  }
+  h += `</div><div class="note">Зелене: виконано · Бордове: сьогодні · Пунктир: ще закрито · 🎁 подарунок</div>`;
+  app.innerHTML = h;
+  window.scrollTo(0, 0);
+}
+
+function showDay(n){
+  const d = S.days[n-1]; if (!d) return;
+  const isDone = S.done.includes(n);
+  if (tg) { tg.BackButton.show(); }
+  let h = `<button class="back" onclick="calendar()">← До календаря</button><div class="card">
+    <div class="day">${esc(d.week)} · День ${n}</div><h2>${d.title}</h2>
+    <div class="txt">${d.text}</div>
+    <div class="task"><b>Завдання на сьогодні.</b> ${d.task}</div>
+    <button class="btn ${isDone?'ok':''}" id="doneBtn" onclick="markDone(${n})">${isDone?S.btn_done_already:S.btn_done}</button>`;
+  if (d.gift) h += `<button class="btn2" onclick="gift(${n})">${esc(d.gift_btn)}</button>`;
+  h += `</div><div class="nav" style="margin-top:14px">
+    ${n>1?`<button class="btn2" onclick="showDay(${n-1})">← День ${n-1}</button>`:''}
+    ${n<S.opened?`<button class="btn2" onclick="showDay(${n+1})">День ${n+1} →</button>`:''}</div>`;
+  app.innerHTML = h;
+  window.scrollTo(0, 0);
+}
+
+async function markDone(n){
+  if (S.done.includes(n)) return;
+  try { const r = await api('/api/advent/done',{day:n}); S.done = r.done; haptic();
+    toast(`Виконано ✨ Уже ${S.done.length} з ${S.total}`); showDay(n);
+  } catch(e){ toast('Не вийшло, спробуйте ще раз 🙏') }
+}
+
+async function gift(n){
+  try { const r = await api('/api/advent/gift',{day:n}); haptic(); toast(r.ok ? r.msg : 'Не вийшло, спробуйте ще раз 🙏');
+  } catch(e){ toast('Не вийшло, спробуйте ще раз 🙏') }
+}
+
+if (tg) tg.BackButton.onClick(calendar);
+
+(async () => {
+  if (!init) { app.innerHTML = '<div class="err">Відкрийте календар з агента в Telegram: кнопка «🎄 Відкрити календар» 🤍</div>'; return; }
+  try { S = await api('/api/advent'); calendar(); }
+  catch(e){ app.innerHTML = '<div class="err">Не вдалося відкрити календар 🙏<br>Закрийте сторінку і спробуйте ще раз.</div>'; }
+})();
+</script>
+</body></html>

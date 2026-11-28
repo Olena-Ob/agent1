@@ -106,3 +106,10 @@
 Мій єдиний особистий акаунт: @oberemchuk
 
 Якщо хтось пише вам від мого імені, пропонує сеанс чи просить гроші, це не я. Не переходьте за посиланнями і не надсилайте оплату. Краще напишіть мені, і я перевірю 🙏
+
+## Адвент «Грудень до себе: 31 день» (з 28.11)
+- t.me/Testvariant_Olena_bot?start=advent — загальне посилання
+- t.me/Testvariant_Olena_bot?start=advent_stories — зі сторіс
+- t.me/Testvariant_Olena_bot?start=advent_kanal1 / advent_kanal2 — з каналів
+- t.me/Testvariant_Olena_bot?start=advent_bio — з шапки профілю
+Людина записується в адвент і щоранку о 9:00 отримує нагадування про нове віконце.
