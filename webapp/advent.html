@@ -104,6 +104,7 @@ function showDay(n){
     <div class="txt">${d.text}</div>
     <div class="task"><b>Завдання на сьогодні.</b> ${d.task}</div>
     <button class="btn ${isDone?'ok':''}" id="doneBtn" onclick="markDone(${n})">${isDone?S.btn_done_already:S.btn_done}</button>`;
+  if (d.media_btn) h += `<button class="btn2" onclick="media(${n})">${esc(d.media_btn)}</button>`;
   if (d.gift) h += `<button class="btn2" onclick="gift(${n})">${esc(d.gift_btn)}</button>`;
   h += `</div><div class="nav" style="margin-top:14px">
     ${n>1?`<button class="btn2" onclick="showDay(${n-1})">← День ${n-1}</button>`:''}
@@ -121,6 +122,11 @@ async function markDone(n){
 
 async function gift(n){
   try { const r = await api('/api/advent/gift',{day:n}); haptic(); toast(r.ok ? r.msg : 'Не вийшло, спробуйте ще раз 🙏');
+  } catch(e){ toast('Не вийшло, спробуйте ще раз 🙏') }
+}
+
+async function media(n){
+  try { const r = await api('/api/advent/media',{day:n}); haptic(); toast(r.ok ? r.msg : 'Не вийшло, спробуйте ще раз 🙏');
   } catch(e){ toast('Не вийшло, спробуйте ще раз 🙏') }
 }
 

@@ -570,6 +570,8 @@ def adv_day_markup(uid, n):
     d = advent.day(n)
     done = n in advent.done_days(uid)
     rows = [[(T.BTN_ADV_DONE_ALREADY if done else T.BTN_ADV_DONE, f"adv:done:{n}")]]
+    if d["media_btn"]:
+        rows.append([(d["media_btn"], f"adv:media:{n}")])
     if d["gift"]:
         rows.append([(d["gift_btn"], f"adv:gift:{n}")])
     url = advent.webapp_url()
@@ -587,6 +589,18 @@ async def adv_show_day(bot, chat_id, uid, n, edit_msg=None):
     text = T.ADV_DAY.format(week=d["week"], n=n, title=d["title"], text=d["text"], task=d["task"])
     db.log_ev(uid, "advent_open", str(n))
     await _show(bot, chat_id, text, adv_day_markup(uid, n), edit_msg)
+    # відео чи аудіо від власниці: перший раз одразу під віконцем, далі кнопкою
+    if advent.media(n) and not db.kv(f"adv_ms:{uid}:{n}"):
+        db.kv(f"adv_ms:{uid}:{n}", "1")
+        await adv_send_media(bot, chat_id, uid, n)
+
+
+async def adv_send_media(bot, chat_id, uid, n):
+    try:
+        if await advent.send_media(bot, chat_id, n):
+            db.log_ev(uid, "advent_media", str(n))
+    except Exception as e:
+        log.warning("advent media %s: %s", n, e)
 
 
 async def adv_list(bot, chat_id, uid, edit_msg=None):
@@ -636,6 +650,8 @@ async def adv_callback(bot, q, uid, chat_id, data):
         except Exception:
             pass
         await bot.send_message(chat_id, T.ADV_DONE_OK.format(done=len(advent.done_days(uid))), parse_mode=HTML)
+    elif parts[1] == "media" and 1 <= n <= advent.visible(uid):
+        await adv_send_media(bot, chat_id, uid, n)
     elif parts[1] == "gift" and 1 <= n <= advent.visible(uid) and T.ADVENT_DAYS[n - 1][3]:
         await adv_give(bot, uid, T.ADVENT_DAYS[n - 1][3])
 
@@ -651,6 +667,51 @@ def adv_stats():
 async def advent_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if config.is_admin(update.effective_user.id):
         await update.message.reply_text(adv_stats(), parse_mode=HTML)
+
+
+async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/video N (тільки власниця): додати чи замінити відео або аудіо у віконці N. /video без номера: список."""
+    uid = update.effective_user.id
+    if not config.is_admin(uid):
+        return
+    chat_id = update.effective_chat.id
+    try:
+        n = int(context.args[0]) if context.args else 0
+    except ValueError:
+        n = 0
+    if not 1 <= n <= advent.TOTAL:
+        days = ", ".join(str(i) for i in range(1, advent.TOTAL + 1) if advent.media(i)) or "поки нічого"
+        await update.message.reply_text(T.ADMIN_MEDIA_HELP.format(days=days), parse_mode=HTML)
+        return
+    state(uid, f"advmedia:{n}")
+    rows = [[(T.BTN_MEDIA_CANCEL, "advm:no")]]
+    if advent.media(n):
+        await advent.send_media(context.bot, chat_id, n)
+        rows.insert(0, [(T.BTN_MEDIA_DEL, f"advm:del:{n}")])
+        await context.bot.send_message(chat_id, T.ADMIN_MEDIA_HAS.format(n=n), reply_markup=kb(rows))
+        return
+    cap = T.ADV_MEDIA_CAPTIONS.get(n, T.ADV_MEDIA_CAPTION)
+    await context.bot.send_message(chat_id, T.ADMIN_MEDIA_ASK.format(n=n, cap=esc(cap)), parse_mode=HTML,
+                                   reply_markup=kb(rows))
+
+
+def msg_media(msg):
+    """Яке відео чи аудіо в повідомленні: (тип, номер файлу в Telegram) або (None, None)."""
+    if msg.video:
+        return "video", msg.video.file_id
+    if msg.video_note:
+        return "video_note", msg.video_note.file_id
+    if msg.voice:
+        return "voice", msg.voice.file_id
+    if msg.audio:
+        return "audio", msg.audio.file_id
+    if msg.animation:
+        return "animation", msg.animation.file_id
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id
+    if msg.document:
+        return "document", msg.document.file_id
+    return None, None
 
 
 async def advent_job(context):
@@ -736,6 +797,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await quiz_callback(context, q, uid, chat_id, data)
     elif data.startswith("adv:"):
         await adv_callback(context.bot, q, uid, chat_id, data)
+    elif config.is_admin(uid) and data == "advm:no":
+        state(uid, "")
+        await q.message.edit_reply_markup(None)
+    elif config.is_admin(uid) and data.startswith("advm:del:"):
+        n = int(data.split(":")[2])
+        advent.del_media(n)
+        state(uid, "")
+        await q.message.edit_text(T.ADMIN_MEDIA_DELETED.format(n=n))
     elif config.is_admin(uid) and data == "advstat":
         await context.bot.send_message(chat_id, adv_stats(), parse_mode=HTML)
     elif data == "home":
@@ -834,6 +903,21 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     st = state(uid)
+
+    # 3а) Власниця надсилає відео чи аудіо для віконця адвенту (/video N)
+    if config.is_admin(uid) and st.startswith("advmedia:"):
+        n = int(st.split(":")[1])
+        kind, fid = msg_media(msg)
+        if not kind:
+            await msg.reply_text(T.ADMIN_MEDIA_BAD, reply_markup=kb([[(T.BTN_MEDIA_CANCEL, "advm:no")]]))
+            return
+        state(uid, "")
+        cap = msg.caption_html if msg.caption else ""
+        advent.set_media(n, kind, fid, cap)
+        await msg.reply_text(T.ADMIN_MEDIA_OK.format(n=n))
+        db.kv(f"adv_ms:{uid}:{n}", "")  # щоб власниця побачила віконце з відео, як людина вперше
+        await adv_show_day(context.bot, chat_id, uid, n)
+        return
 
     # 3) Власниця готує розсилку: показуємо прев'ю
     if config.is_admin(uid) and st == "bc_wait":
@@ -1029,6 +1113,7 @@ async def post_init(app: Application):
                                            BotCommand("dzherela", "Звідки приходять люди"),
                                            BotCommand("test_stat", "Статистика тесту"),
                                            BotCommand("advent_stat", "Статистика адвенту"),
+                                           BotCommand("video", "Відео чи аудіо у віконце адвенту"),
                                            BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
         except Exception as e:
             log.warning("admin commands %s: %s", a, e)
@@ -1048,6 +1133,7 @@ def main():
     app.add_handler(CommandHandler("dzherela", dzherela))
     app.add_handler(CommandHandler("test_stat", test_stat))
     app.add_handler(CommandHandler("advent_stat", advent_stat))
+    app.add_handler(CommandHandler("video", video_cmd))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
