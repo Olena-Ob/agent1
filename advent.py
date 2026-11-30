@@ -60,7 +60,60 @@ def week_name(n):
 def day(n):
     title, text, task, gift = T.ADVENT_DAYS[n - 1]
     return {"n": n, "title": title, "text": text, "task": task, "gift": gift,
-            "gift_btn": T.ADVENT_GIFT_BTN.get(gift, ""), "week": week_name(n)}
+            "gift_btn": T.ADVENT_GIFT_BTN.get(gift, ""), "week": week_name(n), "media_btn": media_btn(n)}
+
+
+# ================== відео чи аудіо від власниці до віконця ==================
+# Власниця надсилає файл агенту командою /video N, агент зберігає його номер у Telegram (db.kv adv_media:N).
+# Так немає ліміту розміру папки: файл живе в Telegram, агент лише пересилає його.
+
+MEDIA_TYPES = ("video", "video_note", "voice", "audio", "photo", "document", "animation")
+
+
+def media(n):
+    try:
+        m = json.loads(db.kv(f"adv_media:{n}") or "{}")
+    except ValueError:
+        return {}
+    return m if m.get("id") and m.get("type") in MEDIA_TYPES else {}
+
+
+def set_media(n, kind, file_id, caption=""):
+    db.kv(f"adv_media:{n}", json.dumps({"type": kind, "id": file_id, "caption": caption}))
+
+
+def del_media(n):
+    db.kv(f"adv_media:{n}", "")
+
+
+def media_btn(n):
+    m = media(n)
+    return T.ADV_MEDIA_BTN.get(m["type"], T.ADV_MEDIA_BTN["video"]) if m else ""
+
+
+async def send_media(bot, chat_id, n):
+    """Надсилає відео чи аудіо віконця. True, якщо надіслано."""
+    m = media(n)
+    if not m:
+        return False
+    cap = m.get("caption") or T.ADV_MEDIA_CAPTIONS.get(n, T.ADV_MEDIA_CAPTION)
+    kw = {"caption": cap, "parse_mode": "HTML"}
+    fid, kind = m["id"], m["type"]
+    if kind == "video":
+        await bot.send_video(chat_id, fid, supports_streaming=True, **kw)
+    elif kind == "video_note":
+        await bot.send_video_note(chat_id, fid)
+    elif kind == "voice":
+        await bot.send_voice(chat_id, fid, **kw)
+    elif kind == "audio":
+        await bot.send_audio(chat_id, fid, **kw)
+    elif kind == "photo":
+        await bot.send_photo(chat_id, fid, **kw)
+    elif kind == "animation":
+        await bot.send_animation(chat_id, fid, **kw)
+    else:
+        await bot.send_document(chat_id, fid, **kw)
+    return True
 
 
 def open_date(n):
@@ -225,12 +278,29 @@ async def start_web(bot):
             return web.json_response({"ok": False})
         return web.json_response({"ok": True, "msg": T.ADV_GIFT_SENT})
 
+    async def api_media(request):
+        data, uid = await body(request)
+        if not uid:
+            return web.json_response({"error": "auth"}, status=403)
+        n = int(data.get("day") or 0)
+        if not 1 <= n <= visible(uid):
+            return web.json_response({"ok": False})
+        try:
+            ok = await send_media(bot, uid, n)
+        except Exception as e:
+            log.warning("advent media: %s", e)
+            ok = False
+        if ok:
+            db.log_ev(uid, "advent_media", str(n))
+        return web.json_response({"ok": ok, "msg": T.ADV_MEDIA_SENT})
+
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/advent", html_page)
     app.router.add_post("/api/advent", api_state)
     app.router.add_post("/api/advent/done", api_done)
     app.router.add_post("/api/advent/gift", api_gift)
+    app.router.add_post("/api/advent/media", api_media)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", "8080"))
