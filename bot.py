@@ -4,6 +4,7 @@
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
 import html
+import random
 import logging
 import os
 from collections import Counter
@@ -644,16 +645,84 @@ async def adv_callback(bot, q, uid, chat_id, data):
     elif parts[1] == "day":
         await adv_show_day(bot, chat_id, uid, n, q.message)
     elif parts[1] == "done" and 1 <= n <= advent.visible(uid):
-        advent.mark_done(uid, n)
+        new = advent.mark_done(uid, n)
         try:
             await q.message.edit_reply_markup(adv_day_markup(uid, n))
         except Exception:
             pass
         await bot.send_message(chat_id, T.ADV_DONE_OK.format(done=len(advent.done_days(uid))), parse_mode=HTML)
+        if new:
+            await adv_after_done(bot, uid)
+    elif parts[1] == "disc":
+        await adv_discount(bot, q.from_user)
+    elif parts[1] == "ask":
+        await ask_start(chat_id, SimpleNamespace(bot=bot), uid, "raffle")
     elif parts[1] == "media" and 1 <= n <= advent.visible(uid):
         await adv_send_media(bot, chat_id, uid, n)
     elif parts[1] == "gift" and 1 <= n <= advent.visible(uid) and T.ADVENT_DAYS[n - 1][3]:
         await adv_give(bot, uid, T.ADVENT_DAYS[n - 1][3])
+
+
+async def adv_after_done(bot, uid):
+    """Коли людина позначила ✅ усі 31 віконце: знижка 15% (один раз)."""
+    if len(advent.done_days(uid)) < advent.TOTAL or db.kv(f"adv_full:{uid}"):
+        return
+    db.kv(f"adv_full:{uid}", "1")
+    db.log_ev(uid, "advent_full")
+    await bot.send_message(uid, T.ADV_FULL, parse_mode=HTML,
+                           reply_markup=kb([[(T.BTN_ADV_DISCOUNT, "adv:disc")], [(T.BTN_HOME, "home")]]))
+    await notify_admins(bot, T.ADMIN_ADV_FULL.format(who=user_who(uid)))
+
+
+async def adv_discount(bot, u):
+    db.log_ev(u.id, "advent_discount")
+    await bot.send_message(u.id, T.ADV_DISCOUNT_SENT, reply_markup=kb_bottom(u.id))
+    await notify_admins(bot, T.ADMIN_ADV_DISCOUNT.format(who=who(u), uid=u.id))
+
+
+def user_who(uid):
+    with db.conn() as c:
+        r = c.execute("SELECT name, username FROM users WHERE user_id=?", (uid,)).fetchone()
+    return who({"name": r[0], "username": r[1]}) if r else str(uid)
+
+
+async def raffle_job(context):
+    """24.12 о 20:00: розіграш ченелінгів серед тих, хто виконав від 15 віконець. Один раз."""
+    t = advent.now()
+    if (t.year, t.month, t.day) != (T.ADVENT_YEAR, 12, T.ADV_RAFFLE_DAY) or t.hour < T.ADV_RAFFLE_HOUR:
+        return
+    key = f"adv_raffle:{T.ADVENT_YEAR}"
+    if db.kv(key):
+        return
+    db.kv(key, "1")  # ДО відправки: після перезапуску повтору не буде
+    pool = advent.raffle_pool(ban_ids())
+    if not pool:
+        await notify_admins(context.bot, T.ADMIN_RAFFLE_NONE.format(min=T.ADV_RAFFLE_MIN_DONE))
+        return
+    winners = random.sample(pool, min(T.ADV_RAFFLE_WINNERS, len(pool)))
+    db.kv(f"adv_raffle_win:{T.ADVENT_YEAR}", ",".join(map(str, winners)))
+    ok = fail = 0
+    for target in pool:
+        win = target in winners
+        if win:
+            db.log_ev(target, "raffle_win")
+        try:
+            if win:
+                await context.bot.send_message(target, T.ADV_RAFFLE_WIN, parse_mode=HTML, reply_markup=kb(
+                    [[(T.BTN_RAFFLE_ASK, "adv:ask")], [(T.BTN_HOME, "home")]]))
+            else:
+                await context.bot.send_message(target, T.ADV_RAFFLE_LOSE)
+            ok += 1
+        except Forbidden:
+            db.set_blocked(target)
+            fail += 1
+        except Exception as e:
+            log.warning("raffle %s: %s", target, e)
+            fail += 1
+        await asyncio.sleep(0.06)
+    names = "\n".join(f"• {user_who(w)}, ID <code>{w}</code>" for w in winners)
+    await notify_admins(context.bot, T.ADMIN_RAFFLE.format(min=T.ADV_RAFFLE_MIN_DONE, total=len(pool),
+                                                           winners=names, ok=ok, fail=fail))
 
 
 def adv_stats():
@@ -725,6 +794,7 @@ async def advent_job(context):
     db.kv(key, "1")  # ДО відправки: після перезапуску повтору не буде
     d = advent.day(n)
     text = T.ADV_NEW_DAY.format(n=n, title=esc(d["title"]), gift=T.ADV_NEW_DAY_GIFT if d["gift"] else "")
+    text += T.ADV_NEW_DAY_EXTRA.get(n, "")
     url = advent.webapp_url()
     rows = [[(T.BTN_ADV_TODAY, f"adv:day:{n}")]]
     if url:
@@ -1100,6 +1170,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 async def post_init(app: Application):
     db.init()
     advent.GIVE = adv_give
+    advent.ON_DONE = adv_after_done
     try:
         app.bot_data["web"] = await advent.start_web(app.bot)
     except Exception as e:  # сторінка календаря не завадить агенту працювати
@@ -1142,6 +1213,7 @@ def main():
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_message))
     app.job_queue.run_repeating(report_job, interval=600, first=60)
     app.job_queue.run_repeating(advent_job, interval=300, first=90)  # адвент: нове віконце о 9:00
+    app.job_queue.run_repeating(raffle_job, interval=300, first=120)  # адвент: розіграш 24.12 о 20:00
     app.job_queue.run_repeating(jr_link_job, interval=600, first=20)  # посилання в групу з заявками  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
     log.info("Агент запускається")
