@@ -230,6 +230,7 @@ def state_json(uid):
             "weeks": [{"from": a, "name": b} for a, b in T.ADVENT_WEEKS],
             "days": [day(n) for n in range(1, vis + 1)],
             "soon": T.ADV_SOON if vis == 0 else "", "gift_sent": T.ADV_GIFT_SENT,
+            "discount": T.ADV_PAGE_DISCOUNT, "discount_done": T.ADV_PAGE_DISCOUNT_DONE,
             "btn_done": T.BTN_ADV_DONE, "btn_done_already": T.BTN_ADV_DONE_ALREADY}
 
 
