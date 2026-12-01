@@ -20,6 +20,7 @@ log = logging.getLogger("advent")
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOTAL = len(T.ADVENT_DAYS)
 GIVE = None  # bot.py підставляє сюди функцію видачі подарунка: async GIVE(bot, uid, kind)
+ON_DONE = None  # bot.py: async ON_DONE(bot, uid) після позначки ✅ (знижка за всі 31)
 
 
 # ================== дні ==================
@@ -180,7 +181,15 @@ def stats_text(names=None):
     prog.sort(reverse=True)
     names = names or {}
     top = "\n".join(f"• {names.get(p, p)}: {k} з {TOTAL}" for k, p in prog[:20] if k) or "• поки ніхто"
-    return T.ADV_STAT.format(opened=op, total=len(people), days=days, people=top)
+    raffle = sum(1 for k, _ in prog if k >= T.ADV_RAFFLE_MIN_DONE)
+    full = sum(1 for k, _ in prog if k >= TOTAL)
+    return T.ADV_STAT.format(opened=op, total=len(people), days=days, people=top, raffle=raffle, full=full)
+
+
+def raffle_pool(skip=()):
+    """Хто бере участь у розіграші: виконали від ADV_RAFFLE_MIN_DONE віконець (без власниці й заблокованих)."""
+    skip = set(skip) | set(config.ADMIN_IDS)
+    return [p for p in participants() if p not in skip and len(done_days(p)) >= T.ADV_RAFFLE_MIN_DONE]
 
 
 # ================== сторінка-календар (міні-застосунок) ==================
@@ -260,8 +269,11 @@ async def start_web(bot):
         if not uid:
             return web.json_response({"error": "auth"}, status=403)
         n = int(data.get("day") or 0)
-        if 1 <= n <= visible(uid):
-            mark_done(uid, n)
+        if 1 <= n <= visible(uid) and mark_done(uid, n) and ON_DONE:
+            try:
+                await ON_DONE(bot, uid)
+            except Exception as e:
+                log.warning("advent on_done: %s", e)
         return web.json_response({"done": done_days(uid)})
 
     async def api_gift(request):
