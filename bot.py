@@ -235,8 +235,8 @@ def user_acts(uid):
         name = T.EV_NAMES.get(ev, ev)
         if ev == "product" and extra in T.PRODUCTS:
             name = f"{name} «{T.PRODUCTS[extra][0]}»"
-        elif ev == "quiz_done" and extra in T.QUIZ_RESULTS:
-            name = f"{name} ({T.QUIZ_RESULTS[extra][0]})"
+        elif ev in ("quiz_done", "quiz2_done") and kviz.result_title(ev, extra):
+            name = f"{name} ({kviz.result_title(ev, extra)})"
         if name not in seen:
             seen.add(name)
             out.append(name)
@@ -364,7 +364,7 @@ async def after_start(context, chat_id, uid, src, is_new):
     Мітка може мати хвіст «_звідки»: rid_direct → чек-лист, prak_stories → практика, seans_kanal1 → міні-сеанс."""
     word = src.split("_")[0]
     product = T.ENTRY_PRODUCTS.get(word) or (word if word in T.PRODUCTS else "")
-    came_for = word in (T.ENTRY_PRACTICE, "test") or product  # прийшла по конкретне: чек-лист разом не шлемо, щоб не завалювати
+    came_for = word in (T.ENTRY_PRACTICE, "test", T.ENTRY_QUIZ2) or product  # прийшла по конкретне: чек-лист разом не шлемо, щоб не завалювати
     if T.GIFT_FILE and (word in ("gift", T.ENTRY_GIFT) or (is_new and not came_for)):
         await give(context.bot, chat_id, uid, "gift")
     if launch and await launch.on_start(context, chat_id, uid, src):
@@ -373,6 +373,8 @@ async def after_start(context, chat_id, uid, src, is_new):
         await give(context.bot, chat_id, uid, "practice")
     elif word == "test":
         await quiz_intro(context.bot, chat_id)
+    elif word == T.ENTRY_QUIZ2:
+        await quiz_intro(context.bot, chat_id, p="qy")
     elif word == "advent":
         await adv_open(context.bot, chat_id, uid)
     elif product:
@@ -505,41 +507,48 @@ async def _show(bot, chat_id, text, markup, edit_msg=None):
     return await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=markup)
 
 
-async def quiz_intro(bot, chat_id, edit_msg=None):
-    await _show(bot, chat_id, *kviz.intro(), edit_msg)
+async def quiz_intro(bot, chat_id, edit_msg=None, p="qz"):
+    await _show(bot, chat_id, *kviz.intro(p), edit_msg)
 
 
 async def quiz_callback(context, q, uid, chat_id, data):
+    """Кнопки тестів: qz:... (тест 1) і qy:... (тест 2 «Що ви відчуваєте…»)."""
     bot = context.bot
-    if data in ("qz:go", "qz:re"):
-        kviz.answers(uid, "")
-        db.log_ev(uid, "quiz_start")
-        await _show(bot, chat_id, *kviz.question(0), q.message)
+    p, rest = data[:2], data[3:]
+    cfg = kviz.QUIZZES[p]
+    if rest == "intro":
+        await quiz_intro(bot, chat_id, q.message, p)
         return
-    if data == "qz:prak":
+    if rest in ("go", "re"):
+        kviz.answers(p, uid, "")
+        db.log_ev(uid, f"{cfg['ev']}_start")
+        await _show(bot, chat_id, *kviz.question(p, 0), q.message)
+        return
+    if rest == "prak":
         await give(bot, chat_id, uid, "practice")
         return
-    if data == "qz:prod" and T.QUIZ_PRODUCT in T.PRODUCTS:
+    if rest == "prod" and T.QUIZ_PRODUCT in T.PRODUCTS:
         db.log_ev(uid, "product", T.QUIZ_PRODUCT)
         await show_product(chat_id, context, T.QUIZ_PRODUCT)
         return
     try:
-        n, i = (int(x) for x in data[3:].split(":"))
+        n, i = (int(x) for x in rest.split(":"))
     except ValueError:
         return
-    ans = kviz.answers(uid)
+    ans = kviz.answers(p, uid)
     if n != len(ans) or not 0 <= i < len(kviz.KEYS):  # старе повідомлення або подвійне натискання
         return
     ans += kviz.KEYS[i]
-    kviz.answers(uid, ans)
-    if len(ans) < len(T.QUIZ_QUESTIONS):
-        await _show(bot, chat_id, *kviz.question(len(ans)), q.message)
+    kviz.answers(p, uid, ans)
+    if len(ans) < len(cfg["questions"]):
+        await _show(bot, chat_id, *kviz.question(p, len(ans)), q.message)
         return
     key = kviz.score(ans)
-    db.log_ev(uid, "quiz_done", key)
-    await _show(bot, chat_id, *kviz.result(key), q.message)
+    db.log_ev(uid, f"{cfg['ev']}_done", key)
+    await _show(bot, chat_id, *kviz.result(p, key), q.message)
     # власниця теж отримує, коли проходить сама: так видно, як це виглядає
-    await notify_admins(bot, T.ADMIN_QUIZ.format(who=who(q.from_user), title=esc(T.QUIZ_RESULTS[key][0])))
+    await notify_admins(bot, T.ADMIN_QUIZ.format(who=who(q.from_user), title=esc(cfg["results"][key][0]),
+                                                 quiz=esc(cfg["title"])))
 
 
 async def test_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -560,6 +569,8 @@ async def adv_give(bot, uid, kind):
         await send_gift(bot, uid, uid)
     elif kind == "quiz":
         await quiz_intro(bot, uid)
+    elif kind == "quiz2":
+        await quiz_intro(bot, uid, p="qy")
     elif kind == "medit" and T.MEDIT_LINK:
         await bot.send_message(uid, T.ADV_MEDIT, parse_mode=HTML,
                                reply_markup=kb([[(T.BTN_MEDIT, T.MEDIT_LINK)], [(T.BTN_HOME, "home")]]))
@@ -863,7 +874,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if launch and data.startswith("lc:"):
         await launch.on_callback(update, context, data)
-    elif data.startswith("qz:"):
+    elif data.startswith(("qz:", "qy:")):
         await quiz_callback(context, q, uid, chat_id, data)
     elif data.startswith("adv:"):
         await adv_callback(context.bot, q, uid, chat_id, data)
@@ -941,7 +952,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if launch and text == T.BTN_LAUNCH:
             await launch.show_card(context.bot, chat_id, uid)
         elif text == T.BTN_QUIZ:
-            await quiz_intro(context.bot, chat_id)
+            await _show(context.bot, chat_id, *kviz.choose())
         elif text == T.BTN_ADVENT:
             await adv_open(context.bot, chat_id, uid)
         elif text == T.BTN_MAIN:

@@ -11,10 +11,29 @@
 
 Тест «Що насправді керує вашими виборами?»: `?start=test_direct` (ManyChat), `test_stories`, `test_kanal1`, `test_kanal2`.
 
+Тест «Що ви відчуваєте, коли в житті щось іде не так?» (з 1.12): `?start=pochuttia_direct` (ManyChat), `pochuttia_stories`,
+`pochuttia_kanal1`, `pochuttia_kanal2`. Ще він є в меню («🧭 Пройти тест» → вибір тесту) і подарунком у 21 віконці адвенту.
+
 Шапка профілю Instagram: `https://t.me/Testvariant_Olena_bot?start=bio`
 
 Можна вигадати нове «звідки» латиницею без пробілів: `rid_reels`, `prak_efir`. Агент зрозуміє само слово до «_»,
 а у звіті о 9:00 буде видно все посилання повністю.
+
+## ManyChat на слово ПОЧУТТЯ (тест «Що ви відчуваєте…»)
+
+Дві автоматизації, як для РІД: Direct message і Post or Reel comment → any post or reel.
+Слова: ПОЧУТТЯ, ПОЧУТТЯХ, POCHUTTIA. Follow / email / follow up вимкнені.
+
+Публічні відповіді під коментарем:
+- Надіслала вам у Direct 🤍
+- Тест уже чекає на вас у Direct ✨
+- Перевірте Direct 🌿
+
+Повідомлення в Direct:
+
+Дякую, що написали 🤍 Ось тест «Що ви відчуваєте, коли в житті щось іде не так?»: 6 питань, 2 хвилини, і ви побачите, звідки ваша перша реакція 👇
+
+Кнопка «Пройти тест» → https://t.me/Testvariant_Olena_bot?start=pochuttia_direct
 
 ## Текст для ManyChat на слово ТЕСТ
 
