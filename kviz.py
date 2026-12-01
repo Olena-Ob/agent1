@@ -49,19 +49,30 @@ def question(p, n):
     lines = [T.QUIZ_PROGRESS.format(n=n + 1, total=len(qs)), "", f"<b>{q}</b>", ""]
     lines += [f"{T.QUIZ_LETTERS[i]}) {o}" for i, o in enumerate(opts)]
     buttons = [(T.QUIZ_LETTERS[i], f"{p}:{n}:{i}") for i in range(len(opts))]
-    return "\n".join(lines), _kb([buttons, [(T.BTN_QUIZ_RESTART, f"{p}:re"), (T.BTN_HOME, "home")]])
+    return "\n".join(lines), _kb([buttons, [(T.BTN_QUIZ_OWN, f"{p}:own:{n}")],
+                                   [(T.BTN_QUIZ_RESTART, f"{p}:re"), (T.BTN_HOME, "home")]])
+
+
+OWN = "-"  # «свій варіант» у рядку відповідей: на результат не впливає
 
 
 def score(ans):
-    """ans: рядок з букв результатів, напр. "AABDC..". Найбільше балів; якщо порівну, то вибір в останньому питанні."""
-    c = Counter(ans)
+    """ans: рядок з букв результатів, напр. "AAB-DC..". Найбільше балів; якщо порівну, то остання відповідь кнопкою.
+    «-» (свій варіант) не рахується. Якщо відповідей кнопками немає зовсім: None."""
+    letters = [x for x in ans if x in KEYS]
+    if not letters:
+        return None
+    c = Counter(letters)
     best = max(c.values())
     top = [k for k in KEYS if c.get(k) == best]
-    return ans[-1] if ans and ans[-1] in top else top[0]
+    return letters[-1] if letters[-1] in top else top[0]
 
 
 def result(p, key):
     cfg = QUIZZES[p]
+    if key is None:  # людина всюди писала свій варіант
+        return T.QUIZ_NO_RESULT, _kb([[(T.BTN_QUIZ_PRODUCT, f"{p}:prod")], [(cfg["ask_btn"], f"write:{cfg['topic']}")],
+                                      [(T.BTN_QUIZ_RESTART, f"{p}:re"), (T.BTN_HOME, "home")]])
     title, text, advice = cfg["results"][key]
     rows = [[(T.BTN_QUIZ_PRODUCT, f"{p}:prod")]]  # новим повідомленням, щоб результат лишився в чаті
     if key in cfg["practice_for"] and T.PRACTICE_FILE:

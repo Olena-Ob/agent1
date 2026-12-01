@@ -531,6 +531,13 @@ async def quiz_callback(context, q, uid, chat_id, data):
         db.log_ev(uid, "product", T.QUIZ_PRODUCT)
         await show_product(chat_id, context, T.QUIZ_PRODUCT)
         return
+    if rest.startswith("own:"):  # «✍️ Свій варіант»: чекаємо текст (стан у базі)
+        n = int(rest[4:]) if rest[4:].isdigit() else -1
+        if n != len(kviz.answers(p, uid)):
+            return
+        state(uid, f"qown:{p}:{n}")
+        await bot.send_message(chat_id, T.QUIZ_OWN_ASK, parse_mode=HTML)
+        return
     try:
         n, i = (int(x) for x in rest.split(":"))
     except ValueError:
@@ -538,17 +545,45 @@ async def quiz_callback(context, q, uid, chat_id, data):
     ans = kviz.answers(p, uid)
     if n != len(ans) or not 0 <= i < len(kviz.KEYS):  # старе повідомлення або подвійне натискання
         return
-    ans += kviz.KEYS[i]
+    if state(uid).startswith("qown:"):
+        state(uid, "")
+    await quiz_next(bot, chat_id, uid, q.from_user, p, ans + kviz.KEYS[i], q.message)
+
+
+async def quiz_next(bot, chat_id, uid, user, p, ans, edit_msg=None):
+    """Зберегти відповідь і показати наступне питання або результат."""
+    cfg = kviz.QUIZZES[p]
     kviz.answers(p, uid, ans)
     if len(ans) < len(cfg["questions"]):
-        await _show(bot, chat_id, *kviz.question(p, len(ans)), q.message)
+        await _show(bot, chat_id, *kviz.question(p, len(ans)), edit_msg)
         return
     key = kviz.score(ans)
-    db.log_ev(uid, f"{cfg['ev']}_done", key)
-    await _show(bot, chat_id, *kviz.result(p, key), q.message)
+    db.log_ev(uid, f"{cfg['ev']}_done", key or "")
+    await _show(bot, chat_id, *kviz.result(p, key), edit_msg)
     # власниця теж отримує, коли проходить сама: так видно, як це виглядає
-    await notify_admins(bot, T.ADMIN_QUIZ.format(who=who(q.from_user), title=esc(cfg["results"][key][0]),
-                                                 quiz=esc(cfg["title"])))
+    title = cfg["results"][key][0] if key else T.QUIZ_NO_RESULT_ADMIN
+    await notify_admins(bot, T.ADMIN_QUIZ.format(who=who(user), title=esc(title), quiz=esc(cfg["title"])))
+
+
+async def quiz_own_answer(bot, chat_id, uid, user, st, text):
+    """Людина написала свій варіант відповіді: власниці повідомлення (можна «Відповісти»), тест іде далі."""
+    state(uid, "")
+    _, p, n = st.split(":")
+    cfg = kviz.QUIZZES.get(p)
+    ans = kviz.answers(p, uid) if cfg else ""
+    if not cfg or int(n) != len(ans):
+        return
+    db.log_ev(uid, "quiz_own", p)
+    head = T.ADMIN_QUIZ_OWN.format(quiz=esc(cfg["title"]), n=int(n) + 1, q=esc(cfg["questions"][int(n)][0]),
+                                   who=who(user), uid=uid, text=esc(text))
+    for a in config.ADMIN_IDS:
+        try:
+            m = await bot.send_message(a, head, parse_mode=HTML)
+            db.kv(f"q:{m.message_id}", uid)  # власниця може натиснути «Відповісти»
+        except Exception as e:
+            log.warning("quiz own to admin: %s", e)
+    await bot.send_message(chat_id, T.QUIZ_OWN_THANKS)
+    await quiz_next(bot, chat_id, uid, user, p, ans + kviz.OWN)
 
 
 async def test_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1009,6 +1044,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len([i for i in db.active_ids() if not config.is_admin(i) and i not in skip])
         await context.bot.send_message(chat_id, T.BC_PREVIEW.format(n=n),
                                        reply_markup=kb([[(T.BTN_SEND, "bc_go")], [(T.BTN_EDIT, "bc_edit"), (T.BTN_NOT_NOW, "bc_no")]]))
+        return
+
+    # 3б) Людина пише свій варіант відповіді в тесті
+    if st.startswith("qown:"):
+        if text:
+            await quiz_own_answer(context.bot, chat_id, uid, u, st, text)
+        else:
+            await msg.reply_text(T.QUIZ_OWN_TEXT_ONLY)
         return
 
     # 4) Людина ставить питання: передаємо власниці
