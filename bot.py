@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
                       ReplyKeyboardMarkup, Update, WebAppInfo)
 from telegram.constants import ParseMode
-from telegram.error import Conflict, Forbidden, NetworkError
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ChatJoinRequestHandler,
                           ChatMemberHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
@@ -1211,7 +1211,11 @@ async def dzherela(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     log.exception("error", exc_info=context.error)
     # Тимчасові збої (обрив зв'язку, дві копії під час оновлення): агент сам відновлюється, власницю не турбуємо
-    if isinstance(context.error, (Conflict, NetworkError)) and not isinstance(update, Update):
+    err = context.error
+    if isinstance(err, Conflict) and not isinstance(update, Update):
+        return
+    # Обрив зв'язку з Telegram (ConnectError, ReadError, TimedOut): власниці не пишемо навіть під час дії людини
+    if isinstance(err, NetworkError) and not isinstance(err, BadRequest):
         return
     try:
         if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
