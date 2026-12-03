@@ -168,7 +168,7 @@ Claude кладе з нього файли агента в папку, збер�
   follow / email / follow up вимкнені). Перевірено з іншого акаунта: працює.
   3.12: ManyChat ЗАВЕРШЕНО (Олена не хоче до нього повертатись). СЕАНС (СЕАНС, СЕАНСУ, СЕАНСИ, SEANS) і ТЕСТ
   (ТЕСТ, ТЕСТУ, TEST): по дві автоматизації LIVE (Direct і коментарі під any post or reel), ведуть на ?start=seans_direct
-  і ?start=test_direct, тексти в POSYLANNYA.md. СЕАНС обидві й ТЕСТ Direct перевірені Оленою з іншого акаунта.
+  і ?start=test_direct, тексти в POSYLANNYA.md. Усі чотири перевірені Оленою з іншого акаунта.
   Шаблон Direct має зайвий запуск «viral, video» і нагадування «Wait 60 sec / Did you have any questions…»: прибирати.
   Назва кнопки в Instagram до 20 знаків.
   ЗУПИНИЛИСЬ ТУТ (3.12): тариф Railway! Trial закінчується ~11.12. Олені: railway.com → Login with GitHub → смужка
