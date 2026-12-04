@@ -4,6 +4,8 @@
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
 import html
+import json
+import re
 import random
 import logging
 import os
@@ -12,7 +14,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
-                      ReplyKeyboardMarkup, Update, WebAppInfo)
+                      MessageEntity, ReplyKeyboardMarkup, Update, WebAppInfo)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ChatJoinRequestHandler,
@@ -197,12 +199,305 @@ async def send_medit_invite(bot, chat_id, uid):
 
 
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Агента зробили адміністратором групи чи каналу: пишемо власниці номер, щоб вписати його в CHANNEL."""
+    """Агента додали адміністратором у групу чи канал (або прибрали): запам'ятовуємо і пишемо власниці."""
     upd = update.my_chat_member
     if not upd or upd.chat.type == "private":
         return
-    if upd.new_chat_member.status == "administrator" and upd.old_chat_member.status != "administrator":
-        await notify_admins(context.bot, T.ADMIN_CHAT_ADDED.format(title=esc(upd.chat.title or ""), id=upd.chat.id))
+    chat, new_m = upd.chat, upd.new_chat_member
+    known = str(chat.id) in pb_chats()
+    if new_m.status == "administrator":
+        pb_chat_save(chat)
+        if not known:
+            await notify_admins(context.bot, T.ADMIN_CHAT_ADDED.format(title=esc(chat.title or ""), id=chat.id))
+        if chat.type == "channel" and not getattr(new_m, "can_post_messages", False):
+            await notify_admins(context.bot, T.ADMIN_CHAT_NO_POST.format(title=esc(chat.title or "")))
+    elif known:
+        pb_chat_del(chat.id)
+        await notify_admins(context.bot, T.ADMIN_CHAT_REMOVED.format(title=esc(chat.title or "")))
+
+
+# ================== агент-адміністратор: публікації в групи й канали ==================
+# Список груп і каналів: db.kv("pb_chats") = {"id": {"title", "type", "username"}}.
+# Чернетка поста власниці: db.kv("pb:<uid>") = {"chat": id, "post": {...}}.
+# Заплановані пости: db.kv("pb_sched") = [{"n", "at", "chat", "post"}]: з базою не губляться після оновлення.
+
+def _jload(key, default):
+    try:
+        return json.loads(db.kv(key) or "")
+    except Exception:
+        return default
+
+
+def pb_chats():
+    return _jload("pb_chats", {})
+
+
+def pb_chat_save(chat):
+    chats = pb_chats()
+    chats[str(chat.id)] = {"title": chat.title or str(chat.id), "type": chat.type, "username": chat.username or ""}
+    db.kv("pb_chats", json.dumps(chats, ensure_ascii=False))
+
+
+def pb_chat_del(chat_id):
+    chats = pb_chats()
+    chats.pop(str(chat_id), None)
+    db.kv("pb_chats", json.dumps(chats, ensure_ascii=False))
+
+
+def pb_title(chat_id):
+    return (pb_chats().get(str(chat_id)) or {}).get("title") or str(chat_id)
+
+
+def pb_link(chat_id, mid):
+    """Посилання на пост: у публічному каналі через @назву, у приватному через номер."""
+    c = pb_chats().get(str(chat_id)) or {}
+    if c.get("username"):
+        return f"https://t.me/{c['username']}/{mid}"
+    sid = str(chat_id)
+    return f"https://t.me/c/{sid[4:]}/{mid}" if sid.startswith("-100") else ""
+
+
+async def pb_seed(bot):
+    """Групу з T.CHANNEL агент уже адмініструє: додаємо її в список один раз, без повторного додавання."""
+    if not T.CHANNEL or db.kv("pb_seeded"):
+        return
+    try:
+        chat = await bot.get_chat(T.CHANNEL)
+        me = await bot.get_chat_member(T.CHANNEL, bot.id)
+        if me.status == "administrator":
+            pb_chat_save(chat)
+        db.kv("pb_seeded", "1")
+    except Exception as e:
+        log.warning("pb seed: %s", e)
+
+
+def pb_dash(s):
+    # «—» і «-» займають однаково місця, тож жирний і курсив не зсуваються
+    return (s or "").replace("—", "-")
+
+
+def pb_from_msg(msg):
+    """Пост з повідомлення власниці. Повертає (пост, помилка)."""
+    if msg.media_group_id:
+        return None, T.PB_ALBUM
+    text = msg.text or ""
+    if re.match(r"\s*опитування\s*:", text, re.I):
+        lines = [l.strip() for l in text.split(":", 1)[1].splitlines()]
+        lines = [re.sub(r"^[-•*]\s*", "", l) for l in lines if l]
+        if len(lines) < 3 or len(lines) > 11:
+            return None, T.PB_POLL_BAD
+        q, opts = pb_dash(lines[0])[:300], [pb_dash(o)[:100] for o in lines[1:]]
+        return {"kind": "poll", "q": q, "opts": opts, "what": q}, None
+    ents = lambda es: [e.to_dict() for e in (es or [])]
+    if msg.text:
+        return {"kind": "text", "text": pb_dash(msg.text), "ent": ents(msg.entities), "what": msg.text}, None
+    cap = {"text": pb_dash(msg.caption or ""), "ent": ents(msg.caption_entities)}
+    what = msg.caption or ""
+    for kind in ("photo", "video", "animation", "document", "audio"):
+        m = getattr(msg, kind)
+        if m:
+            fid = m[-1].file_id if kind == "photo" else m.file_id
+            name = {"photo": "фото", "video": "відео", "animation": "гіфка", "document": "файл", "audio": "аудіо"}[kind]
+            return {"kind": kind, "fid": fid, "what": f"({name}) {what}", **cap}, None
+    return {"kind": "copy", "src": [msg.chat_id, msg.message_id], "what": "[файл]"}, None
+
+
+async def pb_deliver(bot, chat_id, p):
+    """Надсилає пост у чат. Повертає номер повідомлення."""
+    ents = [MessageEntity.de_json(e, bot) for e in p.get("ent") or []] or None
+    k = p["kind"]
+    if k == "poll":
+        m = await bot.send_poll(chat_id, p["q"], p["opts"], is_anonymous=True)
+    elif k == "text":
+        m = await bot.send_message(chat_id, p["text"], entities=ents)
+    elif k == "copy":
+        m = await bot.copy_message(chat_id, p["src"][0], p["src"][1])
+    else:
+        send_fn = {"photo": bot.send_photo, "video": bot.send_video, "animation": bot.send_animation,
+                   "document": bot.send_document, "audio": bot.send_audio}[k]
+        m = await send_fn(chat_id, p["fid"], caption=p.get("text") or None, caption_entities=ents if p.get("text") else None)
+    return m.message_id
+
+
+async def pb_choose(bot, chat_id):
+    chats = pb_chats()
+    if not chats:
+        await bot.send_message(chat_id, T.PB_NO_CHATS)
+        return
+    rows = [[(("📣 " if c["type"] == "channel" else "👥 ") + c["title"][:40], f"pbto:{cid}")] for cid, c in chats.items()]
+    rows.append([(T.BTN_PB_NO, "pbno")])
+    await bot.send_message(chat_id, T.PB_CHOOSE, reply_markup=kb(rows))
+
+
+async def pb_on_post(bot, msg, uid, target):
+    post, err = pb_from_msg(msg)
+    if err:
+        await msg.reply_text(err, parse_mode=HTML)
+        return
+    db.kv(f"pb:{uid}", json.dumps({"chat": target, "post": post}, ensure_ascii=False))
+    state(uid, "pb_ready")
+    await pb_deliver(bot, msg.chat_id, post)
+    await bot.send_message(msg.chat_id, T.PB_PREVIEW.format(title=esc(pb_title(target))),
+                           reply_markup=kb([[(T.BTN_PB_GO, "pbgo")], [(T.BTN_PB_TIME, "pbtime"), (T.BTN_PB_EDIT, "pbedit")],
+                                            [(T.BTN_PB_NO, "pbno")]]))
+
+
+async def pb_publish(bot, chat_id, post):
+    """Публікує і повертає текст звіту власниці."""
+    title = esc(pb_title(chat_id))
+    try:
+        mid = await pb_deliver(bot, int(chat_id), post)
+    except Exception as e:
+        log.warning("publish %s: %s", chat_id, e)
+        return T.PB_FAIL.format(title=title, err=esc(str(e)[:200]))
+    link = pb_link(chat_id, mid)
+    return T.PB_DONE_LINK.format(title=title, link=link) if link else T.PB_DONE.format(title=title)
+
+
+def pb_parse_when(s, now):
+    """«завтра 10:00», «сьогодні 19:30», «5.12 10:00», «10:00» → дата й час за Києвом (або None)."""
+    s = (s or "").lower().strip()
+    t = re.search(r"(\d{1,2})[:](\d{2})", s)
+    if not t:
+        return None
+    hh, mm = int(t.group(1)), int(t.group(2))
+    if hh > 23 or mm > 59:
+        return None
+    rest = s[:t.start()] + " " + s[t.end():]
+    day = now.date()
+    d = re.search(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?", rest)
+    try:
+        if d:
+            y = int(d.group(3)) if d.group(3) else now.year
+            y = y + 2000 if y < 100 else y
+            day = day.replace(year=y, month=int(d.group(2)), day=int(d.group(1)))
+            if not d.group(3) and day < now.date():
+                day = day.replace(year=y + 1)
+        elif "післязавтра" in rest:
+            day = day + timedelta(days=2)
+        elif "завтра" in rest:
+            day = day + timedelta(days=1)
+    except ValueError:
+        return None
+    when = datetime(day.year, day.month, day.day, hh, mm, tzinfo=config.TZ)
+    if not d and "сьогодні" not in rest and "завтра" not in rest and when <= now:
+        when += timedelta(days=1)  # просто «10:00», а цей час уже минув: значить, завтра
+    return when
+
+
+def pb_when_str(ts):
+    return datetime.fromtimestamp(ts, config.TZ).strftime("%d.%m о %H:%M")
+
+
+async def pb_on_time(bot, msg, uid):
+    when = pb_parse_when(msg.text, datetime.now(config.TZ))
+    if not when:
+        await msg.reply_text(T.PB_TIME_BAD, parse_mode=HTML)
+        return
+    if when <= datetime.now(config.TZ):
+        await msg.reply_text(T.PB_TIME_PAST)
+        return
+    draft = _jload(f"pb:{uid}", None)
+    state(uid, "")
+    db.kv(f"pb:{uid}", "")
+    if not draft:
+        await msg.reply_text(T.PB_EXPIRED)
+        return
+    sched = _jload("pb_sched", [])
+    n = int(db.kv("pb_n") or 0) + 1
+    db.kv("pb_n", n)
+    sched.append({"n": n, "at": int(when.timestamp()), "chat": draft["chat"], "post": draft["post"]})
+    db.kv("pb_sched", json.dumps(sched, ensure_ascii=False))
+    await msg.reply_text(T.PB_SCHEDULED.format(when=pb_when_str(when.timestamp()), title=esc(pb_title(draft["chat"]))),
+                         parse_mode=HTML, reply_markup=kb([[(T.BTN_PB_UNSCHED.format(n=n), f"pbx:{n}")]]))
+
+
+async def pb_sched_job(context):
+    """Раз на хвилину: публікує пости, час яких настав. Зі списку прибираємо ДО відправки, щоб після оновлення не було повтору."""
+    sched = _jload("pb_sched", [])
+    now = int(datetime.now(config.TZ).timestamp())
+    due = [x for x in sched if x["at"] <= now]
+    if not due:
+        return
+    db.kv("pb_sched", json.dumps([x for x in sched if x["at"] > now], ensure_ascii=False))
+    for x in due:
+        await notify_admins(context.bot, await pb_publish(context.bot, x["chat"], x["post"]))
+
+
+def grupy_text():
+    chats = pb_chats()
+    lines = [T.GRUPY_LINE.format(icon="📣" if c["type"] == "channel" else "👥", title=esc(c["title"])) for c in chats.values()]
+    text = T.GRUPY_TITLE + "\n" + ("\n".join(lines) or T.GRUPY_EMPTY)
+    sched = sorted(_jload("pb_sched", []), key=lambda x: x["at"])
+    if sched:
+        items = "\n".join(T.GRUPY_SCHED_LINE.format(n=x["n"], when=pb_when_str(x["at"]), title=esc(pb_title(x["chat"])),
+                                                    what=esc((x["post"].get("what") or "")[:50])) for x in sched)
+        text += T.GRUPY_SCHED.format(items=items)
+    rows = [[(T.BTN_PUBLISH, "pb")]] + [[(T.BTN_PB_UNSCHED.format(n=x["n"]), f"pbx:{x['n']}")] for x in sched]
+    return text + T.GRUPY_HINT, kb(rows)
+
+
+async def grupy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not config.is_admin(update.effective_user.id):
+        return
+    text, markup = grupy_text()
+    await update.message.reply_text(text, parse_mode=HTML, reply_markup=markup)
+
+
+async def pb_callback(bot, q, uid, chat_id, data):
+    if data == "pb":
+        state(uid, "")
+        await pb_choose(bot, chat_id)
+    elif data == "grupy":
+        text, markup = grupy_text()
+        await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=markup)
+    elif data.startswith("pbto:"):
+        target = data[5:]
+        if target not in pb_chats():
+            await bot.send_message(chat_id, T.PB_EXPIRED)
+            return
+        state(uid, f"pb_wait:{target}")
+        await bot.send_message(chat_id, T.PB_ASK.format(title=esc(pb_title(target))), parse_mode=HTML,
+                               reply_markup=kb([[(T.BTN_PB_NO, "pbno")]]))
+    elif data == "pbgo":
+        draft = _jload(f"pb:{uid}", None)
+        db.kv(f"pb:{uid}", "")  # одразу: повторне натискання нічого не опублікує
+        state(uid, "")
+        if not draft:
+            await bot.send_message(chat_id, T.PB_EXPIRED)
+            return
+        try:
+            await q.message.edit_reply_markup(None)
+        except Exception:
+            pass
+        await bot.send_message(chat_id, await pb_publish(bot, draft["chat"], draft["post"]), parse_mode=HTML,
+                               reply_markup=kb_bottom(uid))
+    elif data == "pbtime":
+        if not db.kv(f"pb:{uid}"):
+            await bot.send_message(chat_id, T.PB_EXPIRED)
+            return
+        state(uid, "pb_time")
+        await bot.send_message(chat_id, T.PB_TIME_ASK, parse_mode=HTML, reply_markup=kb([[(T.BTN_PB_NO, "pbno")]]))
+    elif data == "pbedit":
+        draft = _jload(f"pb:{uid}", None)
+        if not draft:
+            await bot.send_message(chat_id, T.PB_EXPIRED)
+            return
+        state(uid, f"pb_wait:{draft['chat']}")
+        await bot.send_message(chat_id, T.PB_ASK.format(title=esc(pb_title(draft["chat"]))), parse_mode=HTML,
+                               reply_markup=kb([[(T.BTN_PB_NO, "pbno")]]))
+    elif data == "pbno":
+        state(uid, "")
+        db.kv(f"pb:{uid}", "")
+        await bot.send_message(chat_id, T.PB_CANCELLED, reply_markup=kb_bottom(uid))
+    elif data.startswith("pbx:"):
+        n = int(data[4:])
+        sched = _jload("pb_sched", [])
+        db.kv("pb_sched", json.dumps([x for x in sched if x["n"] != n], ensure_ascii=False))
+        if any(x["n"] == n for x in sched):
+            await bot.send_message(chat_id, T.PB_UNSCHEDULED.format(n=n))
+        else:
+            await bot.send_message(chat_id, T.PB_EXPIRED)
 
 
 # ================== заявки в групу: тільки зі схваленням власниці ==================
@@ -869,7 +1164,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     sources = "\n".join(f"• {esc(s)}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
     rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")], [(T.BTN_BANLIST, "banlist"), (T.BTN_STATS, "adm")],
-            [(T.BTN_ADV_STAT, "advstat")]]
+            [(T.BTN_PUBLISH, "pb"), (T.BTN_GRUPY, "grupy")], [(T.BTN_ADV_STAT, "advstat")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -913,6 +1208,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await quiz_callback(context, q, uid, chat_id, data)
     elif data.startswith("adv:"):
         await adv_callback(context.bot, q, uid, chat_id, data)
+    elif config.is_admin(uid) and (data in ("pb", "grupy", "pbgo", "pbtime", "pbedit", "pbno")
+                                   or data.startswith(("pbto:", "pbx:"))):
+        await pb_callback(context.bot, q, uid, chat_id, data)
     elif config.is_admin(uid) and data == "advm:no":
         state(uid, "")
         await q.message.edit_reply_markup(None)
@@ -1033,6 +1331,17 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(T.ADMIN_MEDIA_OK.format(n=n))
         db.kv(f"adv_ms:{uid}:{n}", "")  # щоб власниця побачила віконце з відео, як людина вперше
         await adv_show_day(context.bot, chat_id, uid, n)
+        return
+
+    # 3в) Власниця готує пост у групу чи канал, або пише час публікації
+    if config.is_admin(uid) and st.startswith("pb_wait:"):
+        await pb_on_post(context.bot, msg, uid, st.split(":", 1)[1])
+        return
+    if config.is_admin(uid) and st == "pb_time":
+        if text:
+            await pb_on_time(context.bot, msg, uid)
+        else:
+            await msg.reply_text(T.PB_TIME_BAD, parse_mode=HTML)
         return
 
     # 3) Власниця готує розсилку: показуємо прев'ю
@@ -1235,6 +1544,7 @@ async def post_init(app: Application):
         log.warning("advent web: %s", e)
     if launch:
         launch.setup()
+    await pb_seed(app.bot)
     await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню")])
     for a in config.ADMIN_IDS:
         try:
@@ -1243,6 +1553,7 @@ async def post_init(app: Application):
                                            BotCommand("test_stat", "Статистика тесту"),
                                            BotCommand("advent_stat", "Статистика адвенту"),
                                            BotCommand("video", "Відео чи аудіо у віконце адвенту"),
+                                           BotCommand("grupy", "Групи й канали для публікацій"),
                                            BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
         except Exception as e:
             log.warning("admin commands %s: %s", a, e)
@@ -1263,6 +1574,7 @@ def main():
     app.add_handler(CommandHandler("test_stat", test_stat))
     app.add_handler(CommandHandler("advent_stat", advent_stat))
     app.add_handler(CommandHandler("video", video_cmd))
+    app.add_handler(CommandHandler("grupy", grupy))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
@@ -1272,6 +1584,7 @@ def main():
     app.job_queue.run_repeating(report_job, interval=600, first=60)
     app.job_queue.run_repeating(advent_job, interval=300, first=90)  # адвент: нове віконце о 9:00
     app.job_queue.run_repeating(raffle_job, interval=300, first=120)  # адвент: розіграш 24.12 о 20:00
+    app.job_queue.run_repeating(pb_sched_job, interval=60, first=30)  # пости в групи й канали на час
     app.job_queue.run_repeating(jr_link_job, interval=600, first=20)  # посилання в групу з заявками  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
     log.info("Агент запускається")
