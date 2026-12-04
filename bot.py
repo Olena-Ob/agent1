@@ -288,7 +288,8 @@ def pb_from_msg(msg):
             return None, T.PB_POLL_BAD
         q, opts = pb_dash(lines[0])[:300], [pb_dash(o)[:100] for o in lines[1:]]
         return {"kind": "poll", "q": q, "opts": opts, "what": q}, None
-    ents = lambda es: [e.to_dict() for e in (es or [])]
+    # Преміум-емодзі агент надіслати не може: лишаємо звичайний емодзі замість нього
+    ents = lambda es: [e.to_dict() for e in (es or []) if e.type != "custom_emoji"]
     if msg.text:
         return {"kind": "text", "text": pb_dash(msg.text), "ent": ents(msg.entities), "what": msg.text}, None
     cap = {"text": pb_dash(msg.caption or ""), "ent": ents(msg.caption_entities)}
@@ -334,9 +335,14 @@ async def pb_on_post(bot, msg, uid, target):
     if err:
         await msg.reply_text(err, parse_mode=HTML)
         return
+    try:
+        await pb_deliver(bot, msg.chat_id, post)
+    except Exception as e:
+        log.warning("pb preview: %s", e)
+        await msg.reply_text(T.PB_PREVIEW_FAIL.format(err=esc(str(e)[:200])), parse_mode=HTML)
+        return
     db.kv(f"pb:{uid}", json.dumps({"chat": target, "post": post}, ensure_ascii=False))
     state(uid, "pb_ready")
-    await pb_deliver(bot, msg.chat_id, post)
     await bot.send_message(msg.chat_id, T.PB_PREVIEW.format(title=esc(pb_title(target))),
                            reply_markup=kb([[(T.BTN_PB_GO, "pbgo")], [(T.BTN_PB_TIME, "pbtime"), (T.BTN_PB_EDIT, "pbedit")],
                                             [(T.BTN_PB_NO, "pbno")]]))
