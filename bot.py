@@ -9,6 +9,10 @@ import re
 import random
 import logging
 import os
+import shutil
+import sqlite3
+import tempfile
+import time
 from collections import Counter
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -1217,6 +1221,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif config.is_admin(uid) and (data in ("pb", "grupy", "pbgo", "pbtime", "pbedit", "pbno")
                                    or data.startswith(("pbto:", "pbx:"))):
         await pb_callback(context.bot, q, uid, chat_id, data)
+    elif config.is_admin(uid) and data.startswith("rst:"):
+        await restore_callback(context.bot, q, uid, chat_id, data)
     elif config.is_admin(uid) and data == "advm:no":
         state(uid, "")
         await q.message.edit_reply_markup(None)
@@ -1323,6 +1329,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     st = state(uid)
+
+    # 3б) Власниця надсилає файл копії для /vidnovyty
+    if config.is_admin(uid) and st in ("rst_wait", "rst_ready"):
+        await restore_on_file(context.bot, msg, uid)
+        return
 
     # 3а) Власниця надсилає відео чи аудіо для віконця адвенту (/video N)
     if config.is_admin(uid) and st.startswith("advmedia:"):
@@ -1521,6 +1532,254 @@ async def dzherela(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(sources_text(), parse_mode=HTML)
 
 
+# ================== /admin, /stats, копія бази ==================
+
+def disk_line():
+    """Чи лежить база на диску Railway (Volume), який не стирається після оновлень."""
+    if not any(k.startswith("RAILWAY_") for k in os.environ):
+        return T.DISK_UNKNOWN
+    vol = (os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "").rstrip("/")
+    path = os.path.abspath(config.DB_PATH)
+    return T.DISK_OK if vol and path.startswith(vol + "/") else T.DISK_BAD
+
+
+def admin_text():
+    lines = [T.ADMIN_CMDS_TITLE, ""]
+    lines += [f"/{c} {esc(name)}: {esc(what)}" for c, name, what in T.ADMIN_CMDS]
+    lines.append(T.ADMIN_CMDS_FOOT)
+    d = disk_line()
+    if d:
+        lines += ["", d]
+    return "\n".join(lines)
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not config.is_admin(uid):
+        return
+    m = await update.message.reply_text(admin_text(), parse_mode=HTML)
+    old = db.kv(f"admin_pin:{uid}")
+    try:
+        if old:
+            await context.bot.unpin_chat_message(update.effective_chat.id, int(old))
+    except Exception:
+        pass
+    try:
+        await context.bot.pin_chat_message(update.effective_chat.id, m.message_id, disable_notification=True)
+        db.kv(f"admin_pin:{uid}", m.message_id)
+    except Exception as e:
+        log.warning("pin admin: %s", e)
+
+
+def src_place(src):
+    src = (src or "").strip()
+    if src in ("", "direct"):
+        return T.SRC_PLACES[""]
+    place = src.rsplit("_", 1)[-1] if "_" in src else src
+    return T.SRC_PLACES.get(place, place)
+
+
+def stats_text(now=None):
+    now = int(now or time.time())
+    admins = set(config.ADMIN_IDS)
+    with db.conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT user_id, name, username, src, joined, COALESCE(blocked,0) AS blocked FROM users").fetchall()]
+    rows = [r for r in rows if r["user_id"] not in admins]
+    day, week = now - 86400, now - 7 * 86400
+    per = {}
+    for r in rows:
+        p = per.setdefault(src_place(r["src"]), [0, 0])
+        p[0] += 1
+        if (r["joined"] or 0) >= week:
+            p[1] += 1
+    sources = "\n".join(f"• {esc(k)}: {a} / {w}" for k, (a, w) in sorted(per.items(), key=lambda x: -x[1][0]))
+    last = []
+    for r in sorted(rows, key=lambda r: -(r["joined"] or 0))[:10]:
+        when = datetime.fromtimestamp(r["joined"] or 0, config.TZ).strftime("%d.%m %H:%M")
+        label = f" ({esc(r['src'])})" if r["src"] and r["src"] != "direct" else ""
+        last.append(f"• {who(r)}: {esc(src_place(r['src']))}{label}, {when}")
+    return T.STATS.format(total=len(rows), day=sum(1 for r in rows if (r["joined"] or 0) >= day),
+                          week=sum(1 for r in rows if (r["joined"] or 0) >= week),
+                          blocked=sum(1 for r in rows if r["blocked"]), banned=len(ban_ids()),
+                          sources=sources or T.STATS_NONE, last="\n".join(last) or T.STATS_NONE)
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if config.is_admin(update.effective_user.id):
+        await update.message.reply_text(stats_text(), parse_mode=HTML)
+
+
+def people_in(path):
+    """Скільки людей (без власниці) у файлі бази і коли прийшла остання."""
+    admins = set(config.ADMIN_IDS)
+    c = sqlite3.connect(path)
+    try:
+        rows = c.execute("SELECT user_id, joined FROM users").fetchall()
+    finally:
+        c.close()
+    rows = [r for r in rows if r[0] not in admins]
+    last = max((r[1] or 0 for r in rows), default=0)
+    return len(rows), last
+
+
+def make_backup():
+    """Копія бази у тимчасовий файл (безпечно, навіть коли агент саме пише в базу). Повертає шлях."""
+    d = tempfile.mkdtemp(prefix="kopiia-")
+    path = os.path.join(d, f"kopiia-{datetime.now(config.TZ).strftime('%Y-%m-%d_%H-%M')}.db")
+    src, dst = sqlite3.connect(config.DB_PATH), sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return path
+
+
+async def send_backup(bot, caption=None):
+    """Робить копію і надсилає файл ТІЛЬКИ власниці (власницям з ADMIN_ID)."""
+    try:
+        path = make_backup()
+    except Exception as e:
+        await notify_admins(bot, T.BACKUP_FAIL.format(err=esc(str(e)[:200])))
+        return
+    try:
+        mb = os.path.getsize(path) / 1024 / 1024
+        if mb > 49:
+            await notify_admins(bot, T.BACKUP_TOO_BIG.format(mb=round(mb)))
+            return
+        n, _ = people_in(path)
+        cap = caption or T.BACKUP_CAPTION.format(date=datetime.now(config.TZ).strftime("%d.%m.%Y"), n=n)
+        d = disk_line()
+        if d and d != T.DISK_OK and not caption:
+            cap += "\n\n" + d
+        for a in config.ADMIN_IDS:
+            try:
+                with open(path, "rb") as f:
+                    await bot.send_document(a, f, filename=os.path.basename(path), caption=cap, parse_mode=HTML)
+            except Exception as e:
+                log.warning("backup to %s: %s", a, e)
+    finally:
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+async def backup_job(context):
+    now = datetime.now(config.TZ)
+    if now.hour < T.BACKUP_HOUR or not config.ADMIN_IDS:
+        return
+    day = now.strftime("%Y-%m-%d")
+    if db.kv("backup_day") == day:
+        return
+    db.kv("backup_day", day)  # ДО відправки: після перезапуску копія не повториться
+    await send_backup(context.bot)
+
+
+async def kopiia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if config.is_admin(update.effective_user.id):
+        await send_backup(context.bot)
+
+
+async def check_backup_file(bot, doc):
+    """Завантажує файл копії і перевіряє, що це справжня база агента. Повертає (шлях, людей, остання) або текст помилки."""
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        return T.RESTORE_BIG
+    d = tempfile.mkdtemp(prefix="vidnov-")
+    path = os.path.join(d, "restore.db")
+    f = await bot.get_file(doc.file_id)
+    await f.download_to_drive(path)
+    try:
+        c = sqlite3.connect(path)
+        try:
+            ok = c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            c.close()
+        if not ok or not {"users", "kv", "events"} <= tables:
+            raise ValueError("not a backup")
+        n, last = people_in(path)
+        return path, n, last
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        return T.RESTORE_BAD
+
+
+async def restore_on_file(bot, msg, uid):
+    doc = msg.document
+    if not doc:
+        await msg.reply_text(T.RESTORE_BAD, reply_markup=kb([[(T.BTN_CANCEL, "rst:no")]]))
+        return
+    res = await check_backup_file(bot, doc)
+    if isinstance(res, str):
+        await msg.reply_text(res, reply_markup=kb([[(T.BTN_CANCEL, "rst:no")]]))
+        return
+    path, n, last = res
+    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    db.kv(f"rst_fid:{uid}", doc.file_id)
+    state(uid, "rst_ready")
+    when = datetime.fromtimestamp(last, config.TZ).strftime("%d.%m.%Y %H:%M") if last else "-"
+    await msg.reply_text(T.RESTORE_CONFIRM.format(n=n, last=when), parse_mode=HTML,
+                         reply_markup=kb([[(T.BTN_YES, "rst:yes"), (T.BTN_NO, "rst:no")]]))
+
+
+async def vidnovyty(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid, msg = update.effective_user.id, update.message
+    if not config.is_admin(uid):
+        return
+    if msg.reply_to_message and msg.reply_to_message.document:  # /vidnovyty відповіддю на файл копії
+        await restore_on_file(context.bot, msg.reply_to_message, uid)
+        return
+    state(uid, "rst_wait")
+    await msg.reply_text(T.RESTORE_ASK, parse_mode=HTML, reply_markup=kb([[(T.BTN_CANCEL, "rst:no")]]))
+
+
+async def restore_callback(bot, q, uid, chat_id, data):
+    fid = db.kv(f"rst_fid:{uid}")
+    try:
+        await q.message.edit_reply_markup(None)
+    except Exception:
+        pass
+    if data != "rst:yes" or not fid or state(uid) != "rst_ready":
+        state(uid, "")
+        db.kv(f"rst_fid:{uid}", "")
+        await bot.send_message(chat_id, T.RESTORE_NO)
+        return
+    state(uid, "")
+    db.kv(f"rst_fid:{uid}", "")
+    res = await check_backup_file(bot, SimpleNamespace(file_id=fid, file_size=0))
+    if isinstance(res, str):
+        await bot.send_message(chat_id, res)
+        return
+    path = res[0]
+    try:
+        await send_backup(bot, caption=T.RESTORE_BEFORE)  # про всяк випадок: теперішня база
+        keep = {k: db.kv(k) for k in ("version", "report_day", "backup_day")}  # щоб не повторились звіт і копія
+        src, dst = sqlite3.connect(path), sqlite3.connect(config.DB_PATH)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        db.init()
+        for k, v in keep.items():
+            if v is not None:
+                db.kv(k, v)
+        for a in config.ADMIN_IDS:
+            state(a, "")
+        n, _ = people_in(config.DB_PATH)
+        await bot.send_message(chat_id, T.RESTORE_DONE.format(n=n))
+    except Exception as e:
+        await bot.send_message(chat_id, T.RESTORE_FAIL.format(err=esc(str(e)[:200])))
+    finally:
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if banned(uid):
+        return
+    await ask_start(update.effective_chat.id, context, uid)
+
+
 # ================== помилки, запуск ==================
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -1551,16 +1810,11 @@ async def post_init(app: Application):
     if launch:
         launch.setup()
     await pb_seed(app.bot)
-    await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню")])
+    await app.bot.set_my_commands([BotCommand(c, d) for c, d in T.USER_CMDS])
+    admin_cmds = [BotCommand("start", "🌿 Почати")] + [BotCommand(c, name) for c, name, _ in T.ADMIN_CMDS]
     for a in config.ADMIN_IDS:
         try:
-            await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню"),
-                                           BotCommand("dzherela", "Звідки приходять люди"),
-                                           BotCommand("test_stat", "Статистика тесту"),
-                                           BotCommand("advent_stat", "Статистика адвенту"),
-                                           BotCommand("video", "Відео чи аудіо у віконце адвенту"),
-                                           BotCommand("grupy", "Групи й канали для публікацій"),
-                                           BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
+            await app.bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(a))
         except Exception as e:
             log.warning("admin commands %s: %s", a, e)
     # «Агента оновлено»: один раз на кожну нову версію з texts.VERSION
@@ -1581,6 +1835,11 @@ def main():
     app.add_handler(CommandHandler("advent_stat", advent_stat))
     app.add_handler(CommandHandler("video", video_cmd))
     app.add_handler(CommandHandler("grupy", grupy))
+    app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("kopiia", kopiia))
+    app.add_handler(CommandHandler("vidnovyty", vidnovyty))
+    app.add_handler(CommandHandler("ask", ask_cmd))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
@@ -1591,6 +1850,7 @@ def main():
     app.job_queue.run_repeating(advent_job, interval=300, first=90)  # адвент: нове віконце о 9:00
     app.job_queue.run_repeating(raffle_job, interval=300, first=120)  # адвент: розіграш 24.12 о 20:00
     app.job_queue.run_repeating(pb_sched_job, interval=60, first=30)  # пости в групи й канали на час
+    app.job_queue.run_repeating(backup_job, interval=300, first=150)  # копія бази щодня о 03:00
     app.job_queue.run_repeating(jr_link_job, interval=600, first=20)  # посилання в групу з заявками  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
     log.info("Агент запускається")
